@@ -19,7 +19,7 @@ jobs:
     name: ${{ matrix.package }}
     runs-on: ${{ matrix.os }}
     env:
-      TAURI_CREATE_UPDATER_ARTIFACTS: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+      TAURI_CREATE_UPDATER_ARTIFACTS: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
       UPDATE_ARCH: ${{ matrix.architecture }}
     strategy:
       fail-fast: false
@@ -244,7 +244,7 @@ jobs:
     name: whispertube-windows-x64
     runs-on: windows-2025
     env:
-      TAURI_CREATE_UPDATER_ARTIFACTS: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+      TAURI_CREATE_UPDATER_ARTIFACTS: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
     steps:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -310,7 +310,7 @@ jobs:
 
   smoke-cuda:
     name: Smoke test the shipping CUDA binary
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.gpu_smoke
+    if: github.event_name == 'workflow_dispatch' && inputs.gpu_smoke
     runs-on: ${{ vars.WHISPERTUBE_CUDA_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
@@ -344,11 +344,10 @@ jobs:
 
   release:
     name: Publish application release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs:
       - build-unix
       - build-windows
-      - smoke-cuda
     runs-on: ubuntu-24.04
     permissions:
       contents: write

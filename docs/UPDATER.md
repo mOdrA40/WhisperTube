@@ -41,9 +41,8 @@ package or failed signature verification blocks installation.
 6. The application checks the updater endpoint, presents the available update,
    verifies the signature, and downloads and installs the update.
 
-The application release workflow is triggered by workflow_dispatch or tags
-matching v*. A manual run is intended for QA artifacts; a tag is the normal
-path for a public application release.
+Pushing a `v*` tag triggers a signed public application release. Manual runs
+produce QA artifacts, including when a tag is selected as the ref.
 
 ## Updater artifact formats
 
@@ -118,8 +117,9 @@ log.
 
 ## GPU smoke tests for releases
 
-Release tags require native GPU smoke tests. Set these GitHub Actions repository
-variables to runner labels available to this repository:
+Application releases run the CPU smoke tests as part of the native builds.
+The CUDA smoke test runs on demand. Accelerator release tags still require
+Metal smoke tests. Set the following variables to repository runner labels.
 
 | Variable | Runner |
 | --- | --- |
@@ -127,10 +127,10 @@ variables to runner labels available to this repository:
 | `WHISPERTUBE_METAL_ARM64_RUNNER` | macOS arm64 with a Metal device, Xcode command-line tools, and Node.js 22+ |
 | `WHISPERTUBE_METAL_X64_RUNNER` | macOS x64 with a Metal device, Xcode command-line tools, and Node.js 22+ |
 
-`Build application bundles` tests the checksum-pinned upstream CUDA archive on
-`v*` tags. The test exposes a physical NVIDIA UUID to the CLI and verifies that
-Whisper selects ordinal `0`. It also hides all CUDA devices and checks the
-initialization diagnostic and CPU fallback.
+`Build application bundles` tests the checksum-pinned upstream CUDA archive when
+a manual run enables `gpu_smoke`. The test exposes a physical NVIDIA UUID to
+the CLI and verifies that Whisper selects ordinal `0`. It also hides all CUDA
+devices and checks the initialization diagnostic and CPU fallback.
 
 `Build accelerator packs` tests both Metal archives produced by the build on
 `accelerators-v*` tags. Each test verifies Metal inference, CPU fallback for an
@@ -138,9 +138,9 @@ invalid ordinal, and the CLI's initialization error when a test-only dynamic
 library makes Metal command queue creation fail. The library is built after the
 pack is downloaded for testing and is excluded from the release.
 
-To exercise either workflow without publishing, enable `gpu_smoke` when running
-it manually. Missing runner configuration fails the GPU job on a release tag or
-when the manual input is enabled.
+To test Metal without publishing, run `Build accelerator packs` on a branch
+with `gpu_smoke` enabled. Missing runner configuration fails a requested GPU
+job.
 
 ## Accelerator releases are separate
 

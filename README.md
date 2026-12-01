@@ -70,7 +70,7 @@ then verifies local audio under a 10-second watchdog. Cookies are not mandatory
 when this succeeds. Temporary files are cleaned up; transcription downloads
 audio again. Login, regional and anti-bot restrictions may still require cookies.
 
-YouTube prerequisite for installed applications: install [Node.js 22+](https://nodejs.org/en/download) or [Deno 2.3+](https://docs.deno.com/runtime/getting_started/installation/), put it on PATH, and restart WhisperTube. The installer includes yt-dlp's EJS scripts but does not bundle a JavaScript runtime. The app checks this prerequisite before YouTube extraction and reports a specific error if it is missing or unsupported. Other supported platforms do not require this prerequisite. Installing Whisper models alone does not provide a JavaScript runtime.
+YouTube prerequisite for installed applications: install [Node.js 22+](https://nodejs.org/en/download) or [Deno 2.3+](https://docs.deno.com/runtime/getting_started/installation/), put it on PATH, and restart WhisperTube. The installer includes yt-dlp's EJS scripts but does not bundle a JavaScript runtime. The app checks this prerequisite before YouTube extraction and reports a specific error if it is missing or unsupported. Other supported platforms may need the runtime when they embed a YouTube video. Installing Whisper models alone does not provide a JavaScript runtime.
 
 - Paste a supported video URL and inspect metadata before downloading.
 - Public videos.

@@ -2,6 +2,11 @@ name: Build accelerator packs
 
 on:
   workflow_dispatch:
+    inputs:
+      gpu_smoke:
+        description: Run Metal smoke tests on the configured macOS GPU runners
+        type: boolean
+        default: false
   push:
     tags:
       - "accelerators-v*"
@@ -41,22 +46,29 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install --yes build-essential cmake libvulkan-dev glslc spirv-headers zip
+          sudo apt-get install --yes build-essential cmake libvulkan-dev glslc spirv-headers mesa-vulkan-drivers zip
 
       - name: Install Windows Vulkan SDK
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          choco install vulkan-sdk --yes --no-progress
-          $sdk = Get-ChildItem -Path 'C:\VulkanSDK' -Directory | Sort-Object Name -Descending | Select-Object -First 1
-          if (-not $sdk) { throw 'Vulkan SDK tidak ditemukan setelah instalasi.' }
-          "VULKAN_SDK=$($sdk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          choco install vulkan-sdk --version=1.4.363 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Pemasangan Vulkan SDK gagal ($LASTEXITCODE)." }
+          $sdk = 'C:\VulkanSDK\1.4.363.0'
+          $compiler = Join-Path $sdk 'Bin\glslc.exe'
+          if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+            throw "Vulkan SDK yang dipin tidak ditemukan: $compiler"
+          }
+          & $compiler --version
+          if ($LASTEXITCODE -ne 0) { throw 'Compiler shader Vulkan tidak dapat dijalankan.' }
+          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WHISPERTUBE_WINDOWS_VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build whisper.cpp backend
         shell: bash
         env:
-          WHISPER_VERSION: v1.9.2
-          WHISPER_COMMIT: 306c88f4d1286aec1bf96e544632897886af5501
+          WHISPER_VERSION: v1.9.5
+          WHISPER_COMMIT: d1be6fde11ac6e0407606b4e42fe72d34add8037
           BACKEND: ${{ matrix.backend }}
           PACKAGE_NAME: ${{ matrix.package }}
         run: |
@@ -75,11 +87,16 @@ jobs:
           if [ "$BACKEND" = "metal" ]; then
             cmake -S "$work" -B "$work/build" -C "$GITHUB_WORKSPACE/scripts/whisper-distribution.cmake" -DGGML_METAL=ON -DWHISPER_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
           else
+            if [ "$RUNNER_OS" = "Windows" ] && [ -z "${WHISPERTUBE_WINDOWS_VULKAN_SDK:-}" ]; then
+              echo "Path Vulkan SDK Windows yang dipin belum diteruskan ke build." >&2
+              exit 1
+            fi
+            git -C "$work" apply "$GITHUB_WORKSPACE/scripts/whisper-vulkan-device-discovery.patch"
             cmake -S "$work" -B "$work/build" -C "$GITHUB_WORKSPACE/scripts/whisper-distribution.cmake" -DGGML_VULKAN=ON -DWHISPER_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
           fi
           cmake --build "$work/build" --config Release --target whisper-cli --parallel 2
 
-          cli=$(find "$work/build" -type f \( -name whisper-cli -o -name whisper-cli.exe \) | head -n 1)
+          cli=$(find "$work/build" -type f \( -name whisper-cli -o -name whisper-cli.exe \) -print -quit)
           if [ -z "$cli" ]; then
             echo "whisper-cli tidak ditemukan setelah build" >&2
             exit 1
@@ -89,10 +106,71 @@ jobs:
           cp -R "$(dirname "$cli")"/* "$stage"/
           # The published stage must run with the complete build tree absent.
           rm -rf "$work"
-          if [ -x "$stage/whisper-cli" ]; then
-            "$stage/whisper-cli" --version
-          else
-            "$stage/whisper-cli.exe" --version
+          staged_cli="$stage/$(basename "$cli")"
+          "$staged_cli" --version
+          if [ "$BACKEND" = "vulkan" ]; then
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              # Lavapipe provides a deterministic device on the headless runner.
+              lavapipe_icd="$(dpkg-query -L "mesa-vulkan-drivers:$(dpkg --print-architecture)" |
+                awk '/\/lvp_icd(\.[^/]+)?\.json$/')"
+              if [[ ! -f "$lavapipe_icd" || ! -r "$lavapipe_icd" ]]; then
+                echo "Expected exactly one readable Lavapipe ICD manifest in mesa-vulkan-drivers." >&2
+                exit 1
+              fi
+              vulkan_inference_env=("VK_DRIVER_FILES=$lavapipe_icd" "GGML_VK_VISIBLE_DEVICES=0")
+              vulkan_ordinal=0
+              visible_output="$(env "${vulkan_inference_env[@]}" "$staged_cli" --list-vulkan-devices 2>&1)"
+              grep -Fxq 'whispertube_vulkan_devices_v2' <<< "$visible_output"
+              grep -Eq '^whispertube_vulkan_device: 0 = llvmpipe( .+)? \| uma: [01]$' <<< "$visible_output"
+              test "$(grep -c '^whispertube_vulkan_device: ' <<< "$visible_output")" -eq 1
+              if grep -Fxq 'whispertube_vulkan_init_failed' <<< "$visible_output"; then
+                echo "Vulkan inventory reported failure with Lavapipe visible." >&2
+                exit 1
+              fi
+
+              # An empty visibility list must still complete successfully.
+              probe_output="$(VK_DRIVER_FILES="$lavapipe_icd" \
+                GGML_VK_VISIBLE_DEVICES= "$staged_cli" --list-vulkan-devices 2>&1)"
+              grep -Fxq 'whispertube_vulkan_devices_v2' <<< "$probe_output"
+              if grep -q '^whispertube_vulkan_device: ' <<< "$probe_output"; then
+                echo "Vulkan inventory unexpectedly listed hidden devices." >&2
+                exit 1
+              fi
+              failure_env="VK_DRIVER_FILES=$stage/missing-vulkan-icd.json"
+            else
+              # Hosted Windows may not expose a Vulkan driver.
+              vulkan_inference_env=()
+              vulkan_ordinal=none
+              probe_status=0
+              probe_output="$("$staged_cli" --list-vulkan-devices 2>&1)" || probe_status=$?
+              probe_output="$(printf '%s' "$probe_output" | tr -d '\r')"
+              if [ "$probe_status" -eq 0 ]; then
+                grep -Fxq 'whispertube_vulkan_devices_v2' <<< "$probe_output"
+                first_ordinal="$(awk '/^whispertube_vulkan_device: [0-9]+ = / { print $2; exit }' <<< "$probe_output")"
+                vulkan_ordinal="${first_ordinal:-none}"
+              else
+                test "$probe_status" -eq 2
+                grep -Fxq 'whispertube_vulkan_init_failed' <<< "$probe_output"
+              fi
+              failure_env="GGML_DISABLE_VULKAN=1"
+            fi
+            failure_status=0
+            failure_output="$(env "$failure_env" "$staged_cli" --list-vulkan-devices 2>&1)" || failure_status=$?
+            failure_output="$(printf '%s' "$failure_output" | tr -d '\r')"
+            test "$failure_status" -eq 2
+            grep -Fxq 'whispertube_vulkan_init_failed' <<< "$failure_output"
+            if grep -Fxq 'whispertube_vulkan_devices_v2' <<< "$failure_output"; then
+              echo "Vulkan inventory reported completion after initialization failed." >&2
+              exit 1
+            fi
+
+            # Keep the model and inference outputs outside the staged archive.
+            model="$RUNNER_TEMP/ggml-base.bin"
+            curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 \
+              --connect-timeout 30 --max-time 600 --output "$model" \
+              https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+            env "${vulkan_inference_env[@]}" node "$GITHUB_WORKSPACE/scripts/verify-native-inference.mjs" \
+              "$model" --vulkan "$staged_cli" "$vulkan_ordinal"
           fi
           node "$GITHUB_WORKSPACE/scripts/verify-runtime-loadpaths.mjs" "$stage"
           echo "$stage" > "$RUNNER_TEMP/stage-path"
@@ -132,10 +210,66 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  smoke-metal:
+    name: Smoke test the shipping Metal binary (${{ matrix.arch }})
+    if: startsWith(github.ref, 'refs/tags/accelerators-') || inputs.gpu_smoke
+    needs: build
+    runs-on: ${{ matrix.runner_label || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: ARM64
+            package: whispertube-macos-arm64-metal
+            runner_label: ${{ vars.WHISPERTUBE_METAL_ARM64_RUNNER }}
+          - arch: X64
+            package: whispertube-macos-x64-metal
+            runner_label: ${{ vars.WHISPERTUBE_METAL_X64_RUNNER }}
+    steps:
+      - name: Require a matching macOS GPU runner
+        if: matrix.runner_label == '' || runner.os != 'macOS' || runner.arch != matrix.arch
+        shell: bash
+        env:
+          REQUIRED_ARCH: ${{ matrix.arch }}
+        run: |
+          echo "::error::Set WHISPERTUBE_METAL_${REQUIRED_ARCH}_RUNNER to the label of a macOS $REQUIRED_ARCH runner with Metal support."
+          exit 1
+
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the exact Metal release archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ matrix.package }}
+          path: ${{ runner.temp }}/metal-pack
+
+      - name: Verify Metal selection and initialization logs
+        shell: bash
+        env:
+          PACKAGE_NAME: ${{ matrix.package }}
+        run: |
+          set -euo pipefail
+          node --test scripts/test-native-inference.mjs
+          scratch="$(mktemp -d "$RUNNER_TEMP/whispertube-metal.XXXXXX")"
+          pack="$RUNNER_TEMP/metal-pack"
+          (cd "$pack" && shasum -a 256 -c "$PACKAGE_NAME.sha256")
+          unzip -q "$pack/$PACKAGE_NAME.zip" -d "$scratch/runtime"
+          xcrun clang -Wall -Wextra -Werror -dynamiclib -framework Metal \
+            scripts/metal-smoke-init-failure.m -o "$scratch/init-failure.dylib"
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 \
+            --connect-timeout 30 --max-time 600 --output "$scratch/ggml-base.bin" \
+            https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+          node scripts/verify-native-inference.mjs "$scratch/ggml-base.bin" --metal \
+            "$scratch/runtime/whisper-cli" "$scratch/init-failure.dylib"
+
   release:
     name: Publish accelerator release
     if: startsWith(github.ref, 'refs/tags/accelerators-')
-    needs: build
+    needs: [build, smoke-metal]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

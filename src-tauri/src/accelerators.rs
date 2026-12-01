@@ -14,13 +14,15 @@ use tokio::io::AsyncWriteExt;
 
 use crate::{
     network,
-    paths::{engine_available, engine_path, is_regular_file, models_dir, user_runtime_dir},
+    paths::{engine_for_status, engine_path, is_regular_file, models_dir, user_runtime_dir},
     process,
     types::{AcceleratorDownloadPayload, AcceleratorInfo},
 };
 
 const RELEASE_REPOSITORY: &str = "mOdrA40/WhisperTube";
-const RELEASE_TAG: &str = "accelerators-v0.1.3";
+// Include the release tag so an older package cannot satisfy a newer catalog
+// even when both packs were built from the same whisper.cpp source tag.
+pub(crate) const PACK_GENERATION: &str = "accelerators-v0.1.4/whisper.cpp-v1.9.5";
 const MAX_ACCELERATOR_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 // The lightest supported model needs about 2 GiB for shared-memory Vulkan;
 // keep an additional 512 MiB headroom for the process and operating system.
@@ -32,19 +34,19 @@ pub const MIN_VULKAN_INSTALL_MEMORY_MB: u64 = 2_560;
 // silently accepted by a shipped build.
 #[allow(dead_code)]
 const METAL_MACOS_ARM64_SHA256: Option<&str> =
-    Some("e35f4d2484f240885b932e8afb6753df1c2b6565377e39841c56e76376637aba");
+    Some("c8e4461678b7f5a9bfb883db14380da04b7b1a3c52abc84b96ba552b43f3b344");
 
 #[allow(dead_code)]
 const METAL_MACOS_X64_SHA256: Option<&str> =
-    Some("1486ca997bc599d537b02e7916dc3f1c47c1d60d17b6574b4aff71e3f0f59bf7");
+    Some("c34879b84464145b4fc859b4816f8eed60cafe0e46cfc92231dd9544fcc7efa8");
 
 #[allow(dead_code)]
 const VULKAN_WINDOWS_X64_SHA256: Option<&str> =
-    Some("a06d3d32d6d3a2e0350eb1b8703bb7fb9a0d53039ab50b41ba8440121d1b7c33");
+    Some("3b03f7dcfabc9146a916f503f89f1d3ee5329d3c7e8eeadb1ba306148a20e47e");
 
 #[allow(dead_code)]
 const VULKAN_LINUX_X64_SHA256: Option<&str> =
-    Some("b27cdd6f6bfb8669de97f137861c771560ccc774d881ef9d5b8d8f6b240a88bc");
+    Some("b5b174bf533a592da66729ea320d4e210823dc16acbb1352fc0ed99fff21323b");
 
 struct PackSpec {
     backend: &'static str,
@@ -108,14 +110,9 @@ fn executable_name() -> &'static str {
     }
 }
 
-pub fn catalog(
-    app: &AppHandle,
-    gpu_detected: bool,
-    vulkan_engine: Option<&Path>,
-) -> Result<Vec<AcceleratorInfo>, String> {
-    Ok(pack_specs()
+pub fn catalog(app: &AppHandle, vulkan_engine: Option<&Path>) -> Vec<AcceleratorInfo> {
+    pack_specs()
         .into_iter()
-        .filter(|_| cfg!(target_os = "macos") || gpu_detected)
         .map(|spec| {
             let (memory_available_mb, memory_required_mb, memory_sufficient) =
                 install_memory_status(spec.backend);
@@ -128,7 +125,7 @@ pub fn catalog(
                 installed: if is_vulkan {
                     vulkan_engine.is_some_and(is_regular_file)
                 } else {
-                    engine_available(app, spec.backend).unwrap_or(false)
+                    engine_for_status(app, spec.backend).is_ok_and(|engine| engine.is_some())
                 },
                 downloadable: spec.trusted_sha256.is_some(),
                 memory_available_mb,
@@ -142,7 +139,7 @@ pub fn catalog(
                 description: spec.description.into(),
             }
         })
-        .collect())
+        .collect()
 }
 
 fn install_memory_status(backend: &str) -> (Option<u64>, Option<u64>, bool) {
@@ -195,13 +192,20 @@ fn emit_progress(
     );
 }
 
+fn release_tag() -> &'static str {
+    PACK_GENERATION
+        .split_once('/')
+        .expect("accelerator pack generation contains a release tag and engine version")
+        .0
+}
+
 async fn release_asset(
     client: &Client,
     asset_name: &str,
     cancelled: &AtomicBool,
 ) -> Result<(String, String, Option<String>), String> {
-    let api_url =
-        format!("https://api.github.com/repos/{RELEASE_REPOSITORY}/releases/tags/{RELEASE_TAG}");
+    let tag = release_tag();
+    let api_url = format!("https://api.github.com/repos/{RELEASE_REPOSITORY}/releases/tags/{tag}");
     let response = network::send_cancelable(
         client.get(api_url),
         cancelled,
@@ -511,7 +515,7 @@ fn validate_staged_capability(
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     let device_indices = if backend == "vulkan" {
-        let devices = crate::system::detect_vulkan_devices_from_engine(engine);
+        let devices = crate::system::detect_vulkan_devices_from_engine(engine, Some(cancelled))?;
         let indices = devices
             .into_iter()
             .filter_map(|device| device.device_index)
@@ -548,8 +552,7 @@ fn validate_staged_capability(
                 .map(|index| format!("device {index}"))
                 .unwrap_or_else(|| "default device".into());
             let output = probe_dir.join(format!("probe-{}", device_index.unwrap_or(0)));
-            let mut command = std::process::Command::new(engine);
-            process::hide_console(&mut command);
+            let mut command = crate::paths::whisper_cli_command(engine);
             if backend == "vulkan" {
                 command.env("GGML_VK_DISABLE_COOPMAT", "1");
                 command.arg("-nfa");
@@ -661,8 +664,7 @@ fn finalize_blocking(
         return Err("Accelerator gagal dipasang ke staging.".into());
     }
     emit_progress(app, spec.backend, 94.0, 0, 0, None);
-    let mut command = std::process::Command::new(&staging_cli);
-    crate::process::hide_console(&mut command);
+    let mut command = crate::paths::whisper_cli_command(&staging_cli);
     command.arg("--version");
     let (status, stderr) = crate::process::run_with_timeout_captured_cancelable(
         &mut command,
@@ -889,8 +891,12 @@ mod tests {
 
     #[test]
     fn pack_asset_matches_target_platform() {
-        assert!(crate::paths::accelerator_runtime_manifest_version()
-            .starts_with(&format!("{}/", super::RELEASE_TAG)));
+        let (tag, version) = crate::paths::accelerator_runtime_manifest_version()
+            .split_once("/whisper.cpp-v")
+            .unwrap();
+        assert_eq!(tag, super::release_tag());
+        assert!(semver::Version::parse(tag.strip_prefix("accelerators-v").unwrap()).is_ok());
+        assert!(semver::Version::parse(version).is_ok());
         let specs = pack_specs();
         if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
             assert_eq!(specs[0].asset_name, "whispertube-windows-x64-vulkan.zip");

@@ -12,8 +12,8 @@ STAGED_FFMPEG=""
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/whispertube-macos.XXXXXX")"
 FFMPEG_VERSION="9.0.2"
 FFMPEG_SOURCE_SHA256="8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
-YT_DLP_VERSION="2026.10.26"
-YT_DLP_SHA256="0f922c15ccc0b83eefa1c8bc9104e434318c4bf16e408e1ee93b7745a6efe0aa"
+YT_DLP_VERSION="2026.11.23"
+YT_DLP_SHA256="57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb"
 YT_DLP_TMP="$RUNTIME/.yt-dlp.tmp"
 
 cleanup() {
@@ -112,8 +112,8 @@ fi
 mv "$YT_DLP_TMP" "$RUNTIME/yt-dlp"
 chmod +x "$RUNTIME/yt-dlp"
 
-WHISPER_VERSION="v1.9.2"
-WHISPER_COMMIT="306c88f4d1286aec1bf96e544632897886af5501"
+WHISPER_VERSION="v1.9.5"
+WHISPER_COMMIT="d1be6fde11ac6e0407606b4e42fe72d34add8037"
 git clone --depth 1 --branch "$WHISPER_VERSION" https://github.com/ggml-org/whisper.cpp.git "$WORK/whisper.cpp"
 actual_whisper_commit="$(git -C "$WORK/whisper.cpp" rev-parse HEAD)"
 if [[ "$actual_whisper_commit" != "$WHISPER_COMMIT" ]]; then

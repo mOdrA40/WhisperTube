@@ -2,6 +2,11 @@ name: Build application bundles
 
 on:
   workflow_dispatch:
+    inputs:
+      gpu_smoke:
+        description: Run the CUDA smoke test on the configured Windows GPU runner
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -66,6 +71,23 @@ jobs:
           (probe / "src/lib.rs").write_text('pub mod process;\n')
           PY
           cargo test --release --manifest-path "$RUNNER_TEMP/process-check/Cargo.toml" --lib 'process::'
+
+      - name: Verify macOS updater bundle recovery
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r version checksum < <(node -p 'const updater = require("./scripts/cargo-advisory-policy.json").vendoredUpdater; updater.version + " " + updater.checksum')
+          probe="$RUNNER_TEMP/tauri-updater-recovery"
+          archive="$RUNNER_TEMP/tauri-plugin-updater.crate"
+          mkdir -p "$probe"
+          cp -R src-tauri/vendor/tauri-plugin-updater/. "$probe/"
+          curl --proto '=https' --proto-redir '=https' -fsSL \
+            "https://static.crates.io/crates/tauri-plugin-updater/tauri-plugin-updater-$version.crate" -o "$archive"
+          printf '%s  %s\n' "$checksum" "$archive" | shasum -a 256 -c -
+          tar -xOf "$archive" "tauri-plugin-updater-$version/Cargo.lock" > "$probe/Cargo.lock"
+          cargo test --locked --manifest-path "$probe/Cargo.toml" --no-default-features \
+            --features rustls-tls,system-proxy --lib updater::tests::
 
       - name: Install Linux Tauri dependencies
         if: runner.os == 'Linux'
@@ -139,8 +161,12 @@ jobs:
       - name: Verify application-linked process lifecycle
         run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib 'process::'
 
-      - name: Verify native decoder success and partial-input failure
-        run: cargo test --release --manifest-path src-tauri/Cargo.toml --lib transcription::tests::native_ffmpeg_accepts_short_track_but_rejects_corrupt_partial_decode -- --ignored --exact
+      - name: Verify AppImage replacement and recovery
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib 'app_update::tests::appimage_'
+
+      - name: Verify native decoding, track selection, and MP3 recovery
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib transcription::tests::native_ -- --ignored
 
       - name: Collect native installers and checksums
         shell: bash
@@ -239,8 +265,8 @@ jobs:
         shell: pwsh
         run: npm run test:uninstall-cleanup
 
-      - name: Verify native decoder success and partial-input failure
-        run: cargo test --release --manifest-path src-tauri/Cargo.toml --lib transcription::tests::native_ffmpeg_accepts_short_track_but_rejects_corrupt_partial_decode -- --ignored --exact
+      - name: Verify native decoding, track selection, and MP3 recovery
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib transcription::tests::native_ -- --ignored
 
       - name: Verify real CPU inference before distributing artifacts
         shell: pwsh
@@ -282,12 +308,47 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  smoke-cuda:
+    name: Smoke test the shipping CUDA binary
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.gpu_smoke
+    runs-on: ${{ vars.WHISPERTUBE_CUDA_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    steps:
+      - name: Require a configured Windows GPU runner
+        if: vars.WHISPERTUBE_CUDA_RUNNER == '' || runner.os != 'Windows' || runner.arch != 'X64'
+        shell: bash
+        run: |
+          echo '::error::Set WHISPERTUBE_CUDA_RUNNER to the label of a Windows x64 runner with an NVIDIA GPU.'
+          exit 1
+
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify CUDA selection and initialization logs
+        shell: pwsh
+        run: |
+          $devices = & nvidia-smi --query-gpu=uuid --format=csv,noheader
+          if ($LASTEXITCODE -ne 0 -or -not $devices) { throw 'No NVIDIA GPU available to CUDA smoke test.' }
+          $uuid = ($devices | Select-Object -First 1).Trim()
+          node --test scripts/test-native-inference.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'GPU log validator tests failed.' }
+          # Installs the same SHA-256-pinned upstream release asset as the application.
+          ./scripts/install-cuda-engine.ps1
+          $engine = Join-Path $PWD 'src-tauri/runtime-dev/windows/cuda/whisper-cli.exe'
+          $model = Join-Path $env:RUNNER_TEMP 'ggml-base.bin'
+          Invoke-WebRequest -Uri 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin' -OutFile $model -TimeoutSec 600
+          node scripts/verify-native-inference.mjs $model --cuda $engine $uuid
+          if ($LASTEXITCODE -ne 0) { throw 'Shipping CUDA smoke test failed.' }
+
   release:
     name: Publish application release
     if: startsWith(github.ref, 'refs/tags/v')
     needs:
       - build-unix
       - build-windows
+      - smoke-cuda
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -335,6 +396,17 @@ jobs:
           for required in "$windows_asset" "$mac_x64_asset" "$mac_arm64_asset" "$linux_asset" "$linux_deb_asset"; do
             if [[ -z "$required" || ! -f "$required" || ! -f "$required.sig" ]]; then
               echo "Artifact updater atau signature tidak lengkap: ${required:-<kosong>}" >&2
+              exit 1
+            fi
+            if ! signed_version="$(
+              base64 -d "$required.sig" | awk -F '\t' '
+                NR == 3 && /^trusted comment: / {
+                  for (i = 2; i <= NF; i++) {
+                    if ($i ~ /^version:/) print substr($i, 9)
+                  }
+                }'
+            )" || [[ "$signed_version" != "$version" ]]; then
+              echo "Versi di signature updater $(basename "$required") harus cocok dengan tag $version." >&2
               exit 1
             fi
           done

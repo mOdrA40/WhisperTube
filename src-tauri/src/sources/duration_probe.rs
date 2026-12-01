@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -213,7 +214,7 @@ pub(super) fn recover_public_duration(
     app: &AppHandle,
     yt_dlp: &Path,
     url: &str,
-    runtime_args: &[String],
+    runtime_args: &[OsString],
     cookies: &crate::cookies::CookieJar,
     active_pid: &Arc<Mutex<Option<u32>>>,
     cancelled: &Arc<AtomicBool>,
@@ -234,7 +235,7 @@ fn recover_with_tools(
     ffmpeg: &Path,
     yt_dlp: &Path,
     url: &str,
-    runtime_args: &[String],
+    runtime_args: &[OsString],
     cookies: &[String],
     active_pid: &Arc<Mutex<Option<u32>>>,
     cancelled: &Arc<AtomicBool>,

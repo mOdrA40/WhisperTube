@@ -61,12 +61,7 @@ pub struct CompletedTranscript {
 }
 
 fn ordinary_file(path: &Path) -> Result<File, String> {
-    let metadata =
-        fs::symlink_metadata(path).map_err(|e| format!("Gagal membaca file resume: {e}"))?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err("File resume bukan file biasa.".into());
-    }
-    File::open(path).map_err(|e| format!("Gagal membuka file resume: {e}"))
+    crate::durable::open_regular_read(path).map_err(|e| format!("Gagal membuka file resume: {e}"))
 }
 
 impl PcmAudio {
@@ -172,6 +167,38 @@ impl PcmAudio {
         }
         audio.digest = format!("{:x}", hash.finalize());
         Ok(audio)
+    }
+
+    pub(crate) fn matches_samples(
+        &self,
+        other: &Self,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        if self.samples != other.samples {
+            return Ok(false);
+        }
+        let mut left = ordinary_file(&self.path)?;
+        let mut right = ordinary_file(&other.path)?;
+        left.seek(SeekFrom::Start(self.data_offset))
+            .and_then(|_| right.seek(SeekFrom::Start(other.data_offset)))
+            .map_err(|e| format!("Gagal menemukan data PCM: {e}"))?;
+        let mut left_buffer = [0; 64 * 1024];
+        let mut right_buffer = [0; 64 * 1024];
+        let mut remaining = self.samples * 2;
+        while remaining > 0 {
+            if cancelled() {
+                return Err("Job dibatalkan.".into());
+            }
+            let len = remaining.min(left_buffer.len() as u64) as usize;
+            left.read_exact(&mut left_buffer[..len])
+                .and_then(|()| right.read_exact(&mut right_buffer[..len]))
+                .map_err(|e| format!("Gagal membandingkan sampel PCM: {e}"))?;
+            if left_buffer[..len] != right_buffer[..len] {
+                return Ok(false);
+            }
+            remaining -= len as u64;
+        }
+        Ok(true)
     }
 
     pub fn plan(&self, cancelled: impl Fn() -> bool) -> Result<Vec<AudioChunk>, String> {
@@ -283,6 +310,13 @@ fn owned_directory(path: &Path) -> Result<(), String> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_with(path, |file| file.write_all(bytes))
+}
+
+pub(crate) fn atomic_write_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<(), String> {
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = OpenOptions::new()
@@ -290,7 +324,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .create_new(true)
             .open(&temporary)
             .map_err(|e| format!("Gagal membuat checkpoint sementara: {e}"))?;
-        file.write_all(bytes)
+        write(&mut file)
             .and_then(|_| file.sync_all())
             .map_err(|e| format!("Gagal menyimpan checkpoint: {e}"))?;
         drop(file);
@@ -405,29 +439,18 @@ fn normalize_engine_output(output: &mut ChunkOutput, chunk: &AudioChunk) -> Resu
     validate_output(output, chunk)
 }
 
-/// The callback runs only missing/invalid chunks. It must return only after the
-/// native child exits successfully and its complete JSON has been decoded.
-pub fn transcribe_with_budget<F, C, P>(
+fn checkpoint_key(
     audio: &PcmAudio,
-    job_dir: &Path,
     request: &TranscriptRequest,
-    mut run: F,
-    cancelled: C,
-    mut progress: P,
-    check_growth: impl Fn(u64) -> Result<(), String>,
-) -> Result<CompletedTranscript, String>
-where
-    F: FnMut(&Path, &Path, &str, (f64, f64)) -> Result<ChunkOutput, String>,
-    C: Fn() -> bool,
-    P: FnMut(f64, bool),
-{
-    let chunks = audio.plan(&cancelled)?;
+    version: &str,
+    source: &str,
+) -> Result<String, String> {
     let mut identity = serde_json::to_vec(&(
         CHECKPOINT_VERSION,
-        env!("CARGO_PKG_VERSION"),
+        version,
         &audio.digest,
         audio.samples,
-        &request.url,
+        source,
         request.duration.to_bits(),
         crate::models::model_spec(&request.model_id)?.sha256,
         &request.language,
@@ -443,11 +466,92 @@ where
             identity.extend_from_slice(b"/auto-per-section/v2");
         }
     }
-    let key = format!("{:x}", Sha256::digest(identity));
+    Ok(format!("{:x}", Sha256::digest(identity)))
+}
+
+fn read_saved_chunk(
+    directory: &Path,
+    key: &str,
+    chunk: &AudioChunk,
+    inference_language: &str,
+) -> Result<Option<SavedChunk>, String> {
+    let path = directory.join(format!("{:04}.json", chunk.index));
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Gagal membaca checkpoint: {e}")),
+        Ok(metadata) if metadata.len() > MAX_CHECKPOINT_BYTES => {
+            eprintln!(
+                "WhisperTube: checkpoint bagian {} terlalu besar; bagian ini akan diproses ulang.",
+                chunk.index + 1
+            );
+            return Ok(None);
+        }
+        Ok(_) => {}
+    }
+    let mut bytes = Vec::new();
+    ordinary_file(&path)?
+        .take(MAX_CHECKPOINT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Gagal membaca checkpoint: {e}"))?;
+    let decoded = serde_json::from_slice::<SavedChunk>(&bytes)
+        .ok()
+        .filter(|saved| {
+            bytes.len() as u64 <= MAX_CHECKPOINT_BYTES
+                && saved.version == CHECKPOINT_VERSION
+                && saved.key == key
+                && &saved.chunk == chunk
+                && saved.inference_language == inference_language
+                && validate_output(&saved.output, chunk).is_ok()
+        });
+    if decoded.is_none() {
+        eprintln!(
+            "WhisperTube: checkpoint bagian {} tidak valid; bagian ini akan diproses ulang.",
+            chunk.index + 1
+        );
+    }
+    Ok(decoded)
+}
+
+pub(crate) struct CheckpointRequest<'a> {
+    pub request: &'a TranscriptRequest,
+    pub verified_legacy_source: Option<&'a str>,
+}
+
+/// The callback runs only missing/invalid chunks. It must return only after the
+/// native child exits successfully and its complete JSON has been decoded.
+pub(crate) fn transcribe_with_budget<F, C, P>(
+    audio: &PcmAudio,
+    job_dir: &Path,
+    checkpoint: CheckpointRequest<'_>,
+    mut run: F,
+    cancelled: C,
+    mut progress: P,
+    check_growth: impl Fn(u64) -> Result<(), String>,
+) -> Result<CompletedTranscript, String>
+where
+    F: FnMut(&Path, &Path, &str, (f64, f64)) -> Result<ChunkOutput, String>,
+    C: Fn() -> bool,
+    P: FnMut(f64, bool),
+{
+    let request = checkpoint.request;
+    let chunks = audio.plan(&cancelled)?;
+    let key = checkpoint_key(audio, request, env!("CARGO_PKG_VERSION"), &request.url)?;
     let root = job_dir.join(".checkpoints");
     owned_directory(&root)?;
     let directory = root.join(&key);
     owned_directory(&directory)?;
+    let mut legacy_dirs = Vec::new();
+    if let Some(source) = checkpoint.verified_legacy_source {
+        // These releases used metadata-based local URLs with this checkpoint
+        // format. Read them only for the WAV that passed PCM verification.
+        for version in ["0.2.5", "0.2.4", "0.2.3", "0.2.2", "0.2.1"] {
+            let legacy_key = checkpoint_key(audio, request, version, source)?;
+            let legacy_dir = root.join(&legacy_key);
+            if crate::durable::require_plain_directory(&legacy_dir).is_ok() {
+                legacy_dirs.push((legacy_dir, legacy_key));
+            }
+        }
+    }
     let chunk_audio = directory.join("current.wav");
     let prefix = directory.join("current");
     let mut segments = Vec::new();
@@ -465,35 +569,19 @@ where
                 &request.language
             };
         let path = directory.join(format!("{:04}.json", chunk.index));
-        let saved = match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("Gagal membaca checkpoint: {e}")),
-            Ok(metadata) if metadata.len() > MAX_CHECKPOINT_BYTES => {
-                eprintln!("WhisperTube: checkpoint bagian {} terlalu besar; bagian ini akan diproses ulang.", chunk.index + 1);
-                None
-            }
-            Ok(_) => {
-                let mut bytes = Vec::new();
-                ordinary_file(&path)?
-                    .take(MAX_CHECKPOINT_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| format!("Gagal membaca checkpoint: {e}"))?;
-                let decoded = serde_json::from_slice::<SavedChunk>(&bytes)
-                    .ok()
-                    .filter(|saved| {
-                        bytes.len() as u64 <= MAX_CHECKPOINT_BYTES
-                            && saved.version == CHECKPOINT_VERSION
-                            && saved.key == key
-                            && saved.chunk == chunk
-                            && saved.inference_language == inference_language
-                            && validate_output(&saved.output, &chunk).is_ok()
-                    });
-                if decoded.is_none() {
-                    eprintln!("WhisperTube: checkpoint bagian {} tidak valid; bagian ini akan diproses ulang.", chunk.index + 1);
+        let mut saved = read_saved_chunk(&directory, &key, &chunk, inference_language)?;
+        if saved.is_none() {
+            for (legacy_dir, legacy_key) in &legacy_dirs {
+                match read_saved_chunk(legacy_dir, legacy_key, &chunk, inference_language) {
+                    Ok(Some(legacy_chunk)) => {
+                        saved = Some(legacy_chunk);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!("WhisperTube legacy checkpoint skipped: {error}"),
                 }
-                decoded
             }
-        };
+        }
         let start_percent = chunk.start as f64 / audio.samples as f64 * 100.0;
         let end_percent = chunk.end as f64 / audio.samples as f64 * 100.0;
         let reused = saved.is_some();
@@ -501,11 +589,11 @@ where
             saved.output
         } else {
             progress(start_percent, false);
-            // An interrupted child can leave scratch outputs from a prior attempt.
-            clear_chunk_output(&prefix)?;
-            let current_bytes = fs::metadata(&chunk_audio).map_or(0, |metadata| metadata.len());
-            let chunk_bytes = (chunk.end - chunk.start) * 2 + 44;
-            check_growth(chunk_bytes.saturating_sub(current_bytes))?;
+            // An interrupted attempt can leave a scratch WAV and engine outputs.
+            // Reclaim their space before budgeting the full padded staging WAV.
+            clear_chunk_scratch(&prefix)?;
+            let chunk_bytes = (chunk.end - chunk.start).max(SAMPLE_RATE) * 2 + 44;
+            check_growth(chunk_bytes)?;
             audio.write_chunk(&chunk, &chunk_audio)?;
             let mut output = run(
                 &chunk_audio,
@@ -516,9 +604,7 @@ where
             normalize_engine_output(&mut output, &chunk)?;
             // The source WAV and prior checkpoints are sufficient for resume.
             // Reclaim scratch space before allocating the durable checkpoint.
-            clear_chunk_output(&prefix)?;
-            fs::remove_file(&chunk_audio)
-                .map_err(|e| format!("Gagal membersihkan audio potongan: {e}"))?;
+            clear_chunk_scratch(&prefix)?;
             let saved = SavedChunk {
                 version: CHECKPOINT_VERSION,
                 key: key.clone(),
@@ -574,12 +660,16 @@ where
     })
 }
 
-fn clear_chunk_output(prefix: &Path) -> Result<(), String> {
-    for extension in ["json", "txt", "srt", "vtt"] {
+fn clear_chunk_scratch(prefix: &Path) -> Result<(), String> {
+    for extension in ["json", "txt", "srt", "vtt", "wav"] {
         match fs::remove_file(prefix.with_extension(extension)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Gagal membersihkan output potongan: {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "Gagal membersihkan file sementara potongan ({extension}): {e}"
+                ))
+            }
         }
     }
     Ok(())
@@ -602,7 +692,10 @@ where
     transcribe_with_budget(
         audio,
         job_dir,
-        request,
+        CheckpointRequest {
+            request,
+            verified_legacy_source: None,
+        },
         run,
         cancelled,
         progress,
@@ -610,45 +703,89 @@ where
     )
 }
 
-pub fn write_exports_with_budget(
+pub(crate) fn measure_transcript_output(
+    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> Result<u64, String> {
+    struct Counter(u64);
+    impl Write for Counter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let next = self.0.saturating_add(data.len() as u64);
+            if next > MAX_TRANSCRIPT_RESULT_BYTES {
+                return Err(std::io::Error::other(
+                    "Hasil transcript melebihi batas ukuran aman.",
+                ));
+            }
+            self.0 = next;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = Counter(0);
+    write(&mut counter).map_err(|e| format!("Gagal menyiapkan keluaran transkrip: {e}"))?;
+    Ok(counter.0)
+}
+
+fn write_subtitles(
+    output: &mut dyn Write,
+    segments: &[Segment],
+    web_vtt: bool,
+) -> std::io::Result<()> {
+    if web_vtt {
+        writeln!(output, "WEBVTT\n")?;
+    }
+    for (index, segment) in segments.iter().enumerate() {
+        if web_vtt {
+            writeln!(
+                output,
+                "{} --> {}\n{}\n",
+                segment.from.replace(',', "."),
+                segment.to.replace(',', "."),
+                segment.text
+            )?;
+        } else {
+            writeln!(
+                output,
+                "{}\n{} --> {}\n{}\n",
+                index + 1,
+                segment.from,
+                segment.to,
+                segment.text
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn write_exports_with_budget(
     prefix: &Path,
-    result: &CompletedTranscript,
+    text: &str,
+    segments: &[Segment],
     check_growth: impl Fn(u64) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut srt = String::new();
-    let mut vtt = String::from("WEBVTT\n\n");
-    for (index, segment) in result.segments.iter().enumerate() {
-        srt.push_str(&format!(
-            "{}\n{} --> {}\n{}\n\n",
-            index + 1,
-            segment.from,
-            segment.to,
-            segment.text
-        ));
-        vtt.push_str(&format!(
-            "{} --> {}\n{}\n\n",
-            segment.from.replace(',', "."),
-            segment.to.replace(',', "."),
-            segment.text
-        ));
-    }
-    for (extension, bytes) in [
-        ("txt", result.text.as_bytes()),
-        ("srt", srt.as_bytes()),
-        ("vtt", vtt.as_bytes()),
-    ] {
-        if bytes.len() as u64 > MAX_TRANSCRIPT_RESULT_BYTES {
-            return Err("Export gabungan terlalu besar.".into());
-        }
-        check_growth(bytes.len() as u64)?;
-        atomic_write(&prefix.with_extension(extension), bytes)?;
+    let txt_bytes = measure_transcript_output(|out| out.write_all(text.as_bytes()))?;
+    let srt_bytes = measure_transcript_output(|out| write_subtitles(out, segments, false))?;
+    let vtt_bytes = measure_transcript_output(|out| write_subtitles(out, segments, true))?;
+
+    check_growth(txt_bytes)?;
+    atomic_write(&prefix.with_extension("txt"), text.as_bytes())?;
+    for (extension, bytes, web_vtt) in [("srt", srt_bytes, false), ("vtt", vtt_bytes, true)] {
+        check_growth(bytes)?;
+        atomic_write_with(&prefix.with_extension(extension), |file| {
+            let mut out = std::io::BufWriter::new(file);
+            write_subtitles(&mut out, segments, web_vtt)?;
+            out.flush()
+        })?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 fn write_exports(prefix: &Path, result: &CompletedTranscript) -> Result<(), String> {
-    write_exports_with_budget(prefix, result, |_| Ok(()))
+    write_exports_with_budget(prefix, &result.text, &result.segments, |_| Ok(()))
 }
 
 /// Remove temporary PCM without discarding checkpoint text used for recovery.
@@ -657,25 +794,27 @@ pub fn cleanup_audio(job_dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(&root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("Gagal memeriksa audio checkpoint: {e}")),
-        Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+        Ok(meta) if !meta.is_dir() || crate::durable::is_link(&meta) => {
             return Err("Folder checkpoint bukan direktori biasa.".into())
         }
         Ok(_) => {}
     }
     for entry in fs::read_dir(root).map_err(|e| format!("Gagal membaca checkpoint: {e}"))? {
         let entry = entry.map_err(|e| format!("Gagal membaca checkpoint: {e}"))?;
-        let kind = entry
-            .file_type()
+        let metadata = fs::symlink_metadata(entry.path())
             .map_err(|e| format!("Gagal memeriksa checkpoint: {e}"))?;
-        if kind.is_symlink() {
+        if crate::durable::is_link(&metadata) {
             return Err("Checkpoint berisi symbolic link.".into());
         }
-        if kind.is_dir() {
-            match fs::remove_file(entry.path().join("current.wav")) {
+        if metadata.is_dir() {
+            let audio = entry.path().join("current.wav");
+            match fs::remove_file(&audio) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("Gagal menghapus audio checkpoint: {e}")),
             }
+            crate::durable::sync_parent(&audio)
+                .map_err(|e| format!("Gagal menyinkronkan penghapusan audio checkpoint: {e}"))?;
         }
     }
     Ok(())
@@ -686,7 +825,7 @@ pub fn cleanup(job_dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(&directory) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("Gagal membaca checkpoint: {e}")),
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+        Ok(meta) if meta.is_dir() && !crate::durable::is_link(&meta) => {
             fs::remove_dir_all(directory).map_err(|e| format!("Gagal membersihkan checkpoint: {e}"))
         }
         Ok(_) => Err("Folder checkpoint bukan direktori biasa.".into()),
@@ -841,6 +980,66 @@ mod tests {
     }
 
     #[test]
+    fn verified_legacy_source_reuses_a_released_checkpoint_with_matching_settings() {
+        let mut fixture = Fixture::new(1);
+        let old_source = "file:///recording.wav?size=32044&modified=101&identity=ab-cd-0-10-1";
+        fixture.request.url = format!(
+            "file:///recording.wav?size=32044&modified=101&identity={}",
+            "a".repeat(64)
+        );
+        let audio = fixture.audio();
+        let old_identity = serde_json::to_vec(&(
+            1u8,
+            "0.2.4",
+            &audio.digest,
+            audio.samples,
+            old_source,
+            fixture.request.duration.to_bits(),
+            crate::models::model_spec("base").unwrap().sha256,
+            "id",
+            "cpu",
+            Option::<String>::None,
+            CHUNK_SECONDS,
+        ))
+        .unwrap();
+        let key = format!("{:x}", Sha256::digest(old_identity));
+        let legacy_dir = fixture.root.join(".checkpoints").join(&key);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join("0000.json"),
+            serde_json::to_vec(&SavedChunk {
+                version: 1,
+                key,
+                chunk: audio.plan(|| false).unwrap().remove(0),
+                inference_language: "id".into(),
+                output: output("legacy transcript"),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let run = |request: &TranscriptRequest, legacy_source| {
+            transcribe_with_budget(
+                &audio,
+                &fixture.root,
+                CheckpointRequest {
+                    request,
+                    verified_legacy_source: legacy_source,
+                },
+                |_, _, _, _| Err("inference required".into()),
+                || false,
+                |_, _| {},
+                |_| Ok(()),
+            )
+        };
+        assert!(run(&fixture.request, None).is_err());
+        let mut changed = fixture.request.clone();
+        changed.language = "en".into();
+        assert!(run(&changed, Some(old_source)).is_err());
+        let resumed = run(&fixture.request, Some(old_source)).unwrap();
+        assert_eq!(resumed.text, "legacy transcript");
+    }
+
+    #[test]
     fn completed_chunks_survive_failure_and_restart_without_repeating_work() {
         let fixture = Fixture::new(620);
         let audio = fixture.audio();
@@ -865,14 +1064,23 @@ mod tests {
         assert_eq!(calls, 2);
         assert!(fixture.checkpoint_directory().join("0000.json").exists());
         assert!(!fixture.checkpoint_directory().join("0001.json").exists());
+        assert!(fixture.checkpoint_directory().join("current.wav").exists());
+        // The cache is at quota after the failed attempt. Reclaiming scratch
+        // must make room for the replacement without deleting the first checkpoint.
+        let limit = crate::history::storage_tree_bytes(&fixture.root).unwrap();
+        let budget =
+            crate::history::JobStorageBudget::new(&fixture.root, &fixture.root, limit).unwrap();
         drop(audio); // Retry reconstructs everything from disk, not retained state.
         let audio = fixture.audio();
         let mut resumed_calls = 0;
         let mut reused = 0;
-        let resumed = transcribe(
+        let resumed = transcribe_with_budget(
             &audio,
             &fixture.root,
-            &fixture.request,
+            CheckpointRequest {
+                request: &fixture.request,
+                verified_legacy_source: None,
+            },
             |chunk, prefix, _, _| {
                 assert!(!prefix.with_extension("json").exists());
                 assert!(PcmAudio::open(chunk, 301.0, || false).is_ok());
@@ -883,6 +1091,7 @@ mod tests {
             |_, saved| {
                 reused += usize::from(saved);
             },
+            |bytes| budget.check_growth(bytes),
         )
         .unwrap();
         assert_eq!(resumed_calls, 2);

@@ -225,9 +225,10 @@ impl PcmAudio {
                 let mut bytes = vec![0; (10 * SAMPLE_RATE * 2) as usize];
                 file.read_exact(&mut bytes)
                     .map_err(|e| format!("Gagal membaca jeda audio: {e}"))?;
-                let values = bytes
-                    .chunks_exact(2)
-                    .map(|b| i16::from_le_bytes([b[0], b[1]]) as i64)
+                let (samples, _) = bytes.as_chunks::<2>();
+                let values = samples
+                    .iter()
+                    .map(|&sample| i16::from_le_bytes(sample) as i64)
                     .collect::<Vec<_>>();
                 let window = (SAMPLE_RATE / 5) as usize;
                 let mut energy = values[..window].iter().map(|v| v * v).sum::<i64>();
@@ -408,18 +409,30 @@ fn validate_output(output: &ChunkOutput, chunk: &AudioChunk) -> Result<(), Strin
 
 fn normalize_engine_output(output: &mut ChunkOutput, chunk: &AudioChunk) -> Result<(), String> {
     let duration_ms = (chunk.end - chunk.start) * 1000 / SAMPLE_RATE;
+    let decoder_duration_ms = duration_ms.max(1000);
+    let mut previous_start = 0;
     // Native Whisper can emit text at a single timestamp (including chunk edges).
-    // Preserve that text with a minimum 1 ms subtitle interval, inside real audio.
-    // Missing timestamps are rejected by the JSON parser before this point.
-    for segment in &mut output.segments {
+    // Keep boundary points in real audio, but drop segments entirely in padding.
+    let mut segments = Vec::with_capacity(output.segments.len());
+    for mut segment in std::mem::take(&mut output.segments) {
         let start = timestamp_ms(&segment.from)?;
         let end = timestamp_ms(&segment.to)?;
-        if start == end && start <= duration_ms && duration_ms > 0 {
+        if start < previous_start || end < start {
+            return Err("Rentang timestamp checkpoint tidak valid.".into());
+        }
+        previous_start = start;
+        if duration_ms > 0 && start == end && start <= duration_ms {
             let bounded_start = start.min(duration_ms - 1);
             segment.from = timestamp(bounded_start, ',');
             segment.to = timestamp(bounded_start + 1, ',');
+        } else if (start >= duration_ms && end <= decoder_duration_ms)
+            || (start == duration_ms && end <= decoder_duration_ms + 1000)
+        {
+            continue;
         }
+        segments.push(segment);
     }
+    output.segments = segments;
     if let Some(last) = output.segments.last_mut() {
         let start = timestamp_ms(&last.from)?;
         let end = timestamp_ms(&last.to)?;
@@ -737,25 +750,40 @@ fn write_subtitles(
     if web_vtt {
         writeln!(output, "WEBVTT\n")?;
     }
-    for (index, segment) in segments.iter().enumerate() {
+    let mut cue_number = 0;
+    for segment in segments {
+        // Empty lines delimit cues, including those originating as CRLF or CR.
+        let mut lines = segment
+            .text
+            .split(['\r', '\n'])
+            .filter(|line| !line.trim().is_empty())
+            .peekable();
+        if lines.peek().is_none() {
+            continue;
+        }
         if web_vtt {
             writeln!(
                 output,
-                "{} --> {}\n{}\n",
+                "{} --> {}",
                 segment.from.replace(',', "."),
-                segment.to.replace(',', "."),
-                segment.text
+                segment.to.replace(',', ".")
             )?;
         } else {
-            writeln!(
-                output,
-                "{}\n{} --> {}\n{}\n",
-                index + 1,
-                segment.from,
-                segment.to,
-                segment.text
-            )?;
+            cue_number += 1;
+            writeln!(output, "{cue_number}\n{} --> {}", segment.from, segment.to)?;
         }
+        for line in lines {
+            let text = if web_vtt {
+                line.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            } else {
+                // SubRip players may interpret HTML-like tags without decoding HTML entities.
+                line.replace('<', "<\u{200B}").replace("-->", "-\u{200B}->")
+            };
+            writeln!(output, "{text}")?;
+        }
+        writeln!(output)?;
     }
     Ok(())
 }
@@ -838,6 +866,27 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn subtitle_writers_keep_literal_markup_and_line_breaks_inside_the_cue() {
+        let mut data = output("<b> & -->\r\n\r\nsecond\rthird");
+        data.segments.push(Segment {
+            from: "00:00:02,000".into(),
+            to: "00:00:03,000".into(),
+            text: "next cue".into(),
+        });
+        for (web_vtt, literal_text) in [
+            (true, "&lt;b&gt; &amp; --&gt;"),
+            (false, "<\u{200B}b> & -\u{200B}->"),
+        ] {
+            let mut encoded = Vec::new();
+            write_subtitles(&mut encoded, &data.segments, web_vtt).unwrap();
+            let encoded = String::from_utf8(encoded).unwrap();
+            assert!(encoded.contains(&format!("\n{literal_text}\nsecond\nthird\n\n")));
+            assert!(encoded.ends_with("\nnext cue\n\n"));
+            assert_eq!(encoded.matches(" --> ").count(), 2);
+        }
+    }
+
+    #[test]
     fn native_whisper_point_segment_between_timed_segments_is_preserved() {
         let mut output = ChunkOutput {
             language: "id".into(),
@@ -871,6 +920,51 @@ mod tests {
         assert_eq!(output.segments[1].to, "00:01:01,981");
         assert_eq!(output.segments[0].to, "00:01:01,980");
         assert_eq!(output.segments[2].from, "00:01:03,980");
+    }
+
+    #[test]
+    fn boundary_point_after_padding_is_preserved_without_reversing_timestamps() {
+        let chunk = AudioChunk {
+            index: 0,
+            start: 0,
+            end: 2 * SAMPLE_RATE,
+        };
+        let mut output = output("real");
+        output.segments.extend([
+            Segment {
+                from: "00:00:02,000".into(),
+                to: "00:00:02,200".into(),
+                text: "outside chunk".into(),
+            },
+            Segment {
+                from: "00:00:02,000".into(),
+                to: "00:00:02,000".into(),
+                text: "boundary point".into(),
+            },
+        ]);
+        normalize_engine_output(&mut output, &chunk).unwrap();
+        assert_eq!(output.segments.len(), 2);
+        assert_eq!(output.segments[1].text, "boundary point");
+        assert_eq!(output.segments[1].from, "00:00:01,999");
+        assert_eq!(output.segments[1].to, "00:00:02,000");
+    }
+
+    #[test]
+    fn point_inside_decoder_padding_does_not_lose_valid_output() {
+        let chunk = AudioChunk {
+            index: 0,
+            start: 0,
+            end: SAMPLE_RATE / 2,
+        };
+        let mut output = output("real");
+        output.segments.push(Segment {
+            from: "00:00:00,600".into(),
+            to: "00:00:00,600".into(),
+            text: "inside padding".into(),
+        });
+        normalize_engine_output(&mut output, &chunk).unwrap();
+        assert_eq!(output.segments.len(), 1);
+        assert_eq!(output.segments[0].text, "real");
     }
 
     #[test]

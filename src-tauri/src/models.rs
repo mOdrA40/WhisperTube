@@ -469,6 +469,7 @@ pub async fn download_model(
         )
     };
     let client = AsyncClient::builder()
+        .https_only(true)
         .user_agent(concat!("WhisperTube/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(30))
         .build()
@@ -608,6 +609,7 @@ fn clear_invalid_model_destination(path: &Path) -> Result<(), String> {
 
 fn emit_cuda_progress(
     app: &AppHandle,
+    operation_id: Option<&str>,
     percent: f64,
     downloaded_bytes: u64,
     total_bytes: u64,
@@ -616,6 +618,7 @@ fn emit_cuda_progress(
     let _ = app.emit(
         "cuda-download",
         CudaDownloadPayload {
+            operation_id: operation_id.map(str::to_owned),
             downloaded_bytes,
             total_bytes,
             percent: percent.clamp(0.0, 100.0),
@@ -636,6 +639,7 @@ fn verify_sha256(path: &Path, expected: &str, cancelled: &AtomicBool) -> Result<
 
 async fn download_cuda_package(
     app: &AppHandle,
+    operation_id: Option<&str>,
     zip_path: &Path,
     staging_path: &Path,
     cancelled: &AtomicBool,
@@ -643,8 +647,9 @@ async fn download_cuda_package(
     if cancelled.load(Ordering::SeqCst) {
         return Err("Download CUDA dibatalkan.".into());
     }
-    emit_cuda_progress(app, 0.0, 0, 0, None);
+    emit_cuda_progress(app, operation_id, 0.0, 0, 0, None);
     let client = AsyncClient::builder()
+        .https_only(true)
         .user_agent(concat!("WhisperTube/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(CUDA_CONNECT_TIMEOUT)
         .build()
@@ -774,6 +779,7 @@ async fn download_cuda_package(
         let mut last_progress = Duration::ZERO;
         emit_cuda_progress(
             app,
+            operation_id,
             downloaded as f64 / total_bytes as f64 * 85.0,
             downloaded,
             total.unwrap_or(0),
@@ -817,6 +823,7 @@ async fn download_cuda_package(
             if network::download_progress_due(download_started_at.elapsed(), &mut last_progress) {
                 emit_cuda_progress(
                     app,
+                    operation_id,
                     percent,
                     downloaded,
                     total.unwrap_or(0),
@@ -826,6 +833,7 @@ async fn download_cuda_package(
         }
         emit_cuda_progress(
             app,
+            operation_id,
             total.map_or(0.0, |size| downloaded as f64 / size as f64 * 85.0),
             downloaded,
             total.unwrap_or(0),
@@ -858,6 +866,7 @@ async fn download_cuda_package(
 
 fn finalize_cuda_engine_blocking(
     app: &AppHandle,
+    operation_id: Option<&str>,
     cancelled: &AtomicBool,
     zip_path: &Path,
     extract_path: &Path,
@@ -868,7 +877,7 @@ fn finalize_cuda_engine_blocking(
     if cancelled.load(Ordering::SeqCst) {
         return Err("Download CUDA dibatalkan.".into());
     }
-    emit_cuda_progress(app, 88.0, 0, 0, None);
+    emit_cuda_progress(app, operation_id, 88.0, 0, 0, None);
     crate::archive::extract_zip_safely(zip_path, extract_path, "CUDA", cancelled)?;
     let cli = crate::archive::find_file(extract_path, "whisper-cli.exe", "CUDA", cancelled)?
         .ok_or_else(|| "whisper-cli.exe tidak ditemukan dalam CUDA package.".to_string())?;
@@ -880,7 +889,7 @@ fn finalize_cuda_engine_blocking(
     if !crate::paths::is_regular_file(&staging_cli) {
         return Err("CUDA engine gagal dipasang ke staging.".into());
     }
-    emit_cuda_progress(app, 94.0, 0, 0, None);
+    emit_cuda_progress(app, operation_id, 94.0, 0, 0, None);
     let mut command = crate::paths::whisper_cli_command(&staging_cli);
     command.arg("--version");
     let (status, stderr) = crate::process::run_with_timeout_captured_cancelable(
@@ -914,11 +923,15 @@ fn finalize_cuda_engine_blocking(
         cancelled,
     )?;
     crate::paths::activate_runtime(staging_path, destination, cancelled)?;
-    emit_cuda_progress(app, 100.0, 0, 0, None);
+    emit_cuda_progress(app, operation_id, 100.0, 0, 0, None);
     Ok(())
 }
 
-pub async fn install_cuda_engine(app: AppHandle, cancelled: Arc<AtomicBool>) -> Result<(), String> {
+pub async fn install_cuda_engine(
+    app: AppHandle,
+    cancelled: Arc<AtomicBool>,
+    operation_id: Option<String>,
+) -> Result<(), String> {
     if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         return Err("Download CUDA otomatis saat ini hanya didukung di Windows.".into());
     }
@@ -936,7 +949,14 @@ pub async fn install_cuda_engine(app: AppHandle, cancelled: Arc<AtomicBool>) -> 
         .map_err(|e| format!("Gagal membuat temporary CUDA folder: {e}"))?;
 
     let result = async {
-        download_cuda_package(&app, &zip_path, &staging_path, &cancelled).await?;
+        download_cuda_package(
+            &app,
+            operation_id.as_deref(),
+            &zip_path,
+            &staging_path,
+            &cancelled,
+        )
+        .await?;
         let app_for_finalize = app.clone();
         let cancelled_for_finalize = cancelled.clone();
         let zip_for_finalize = zip_path.clone();
@@ -946,6 +966,7 @@ pub async fn install_cuda_engine(app: AppHandle, cancelled: Arc<AtomicBool>) -> 
         tokio::task::spawn_blocking(move || {
             finalize_cuda_engine_blocking(
                 &app_for_finalize,
+                operation_id.as_deref(),
                 &cancelled_for_finalize,
                 &zip_for_finalize,
                 &extract_for_finalize,
@@ -993,8 +1014,10 @@ fn cleanup_cuda_installation(temporary: &Path, staging: Option<&Path>) -> Vec<St
 
 pub fn delete_model(app: &AppHandle, model_id: &str) -> Result<(), String> {
     let path = model_path(app, model_id)?;
-    if path.exists() {
-        fs::remove_file(&path).map_err(|e| format!("Gagal menghapus model: {e}"))?;
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Gagal menghapus model: {error}")),
     }
     if let Ok(mut cache) = verified_models().lock() {
         cache.remove(&path);

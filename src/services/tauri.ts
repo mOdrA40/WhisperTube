@@ -112,6 +112,10 @@ export async function installAppUpdate(onProgress: (progress: AppUpdateProgress)
   }
 }
 
+export function cancelAppUpdateDownload() {
+  return invoke<void>("cancel_app_update_download");
+}
+
 async function installPendingUpdate(update: Update, onProgress: (progress: AppUpdateProgress) => void) {
   onProgress({ downloadedBytes: 0, totalBytes: null, percent: 0 });
   const progress = new Channel<AppUpdateProgress>(onProgress);
@@ -129,8 +133,8 @@ export function getJobStorageUsage() {
   return invoke<number>("job_storage_usage");
 }
 
-export function installAccelerator(backend: Exclude<BackendChoice, "auto" | "cpu" | "cuda">) {
-  return invoke("install_accelerator", { backend });
+export function installAccelerator(backend: Exclude<BackendChoice, "auto" | "cpu" | "cuda">, operationId?: string) {
+  return invoke("install_accelerator", { backend, ...(operationId === undefined ? {} : { operationId }) });
 }
 
 export function listModels(qwenRuntime?: boolean) {
@@ -182,8 +186,8 @@ export function downloadModel(modelId: string, computeDeviceId: string | null = 
   return invoke("download_model", { modelId, computeDeviceId, ...(operationId === undefined ? {} : { operationId }) });
 }
 
-export function installCudaEngine() {
-  return invoke("install_cuda_engine");
+export function installCudaEngine(operationId?: string) {
+  return operationId === undefined ? invoke("install_cuda_engine") : invoke("install_cuda_engine", { operationId });
 }
 
 export function deleteModel(modelId: string) {
@@ -194,9 +198,10 @@ export function resetUserData() {
   return invoke("reset_user_data");
 }
 
-export function startTranscription(request: TranscriptRequest, notifications?: TranscriptionNotifications | string) {
+export function startTranscription(request: TranscriptRequest, notifications?: TranscriptionNotifications | string, operationId?: string) {
   return invoke<TranscriptResult>("start_transcription", {
     request,
+    ...(operationId === undefined ? {} : { operationId }),
     ...(notifications === undefined ? {} : typeof notifications === "string"
       ? { completionMessage: notifications } : { notifications }),
   });

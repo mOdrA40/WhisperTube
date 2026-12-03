@@ -247,10 +247,11 @@ test "$TAURI_SIGNING_PRIVATE_KEY" = "$EXPECTED_SIGNING_KEY" || exit 3
     assert.ifError(missing.error);
     assert.equal(missing.status, 1);
     assert.match(missing.stderr, /TAURI_SIGNING_PRIVATE_KEY_PATH harus menunjuk file/);
+    const explicitFixture = "explicit-key-fixture";
     const explicit = run({
-      TAURI_SIGNING_PRIVATE_KEY: "explicit-key-fixture",
+      TAURI_SIGNING_PRIVATE_KEY: explicitFixture,
       TAURI_SIGNING_PRIVATE_KEY_PATH: join(root, "missing-key"),
-      EXPECTED_SIGNING_KEY: "explicit-key-fixture",
+      EXPECTED_SIGNING_KEY: explicitFixture,
     });
     assert.ifError(explicit.error);
     assert.equal(explicit.status, 0, explicit.stdout + explicit.stderr);

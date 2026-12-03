@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const runtimePins = JSON.parse(readFileSync(new URL("../src-tauri/runtime-pins.json", import.meta.url), "utf8"));
 const MAX_EXECUTABLE_BYTES = 128 * 1024 * 1024;
 
 // Hash the bytes without executing an old or modified executable.
-export function assertRuntimeDigest(path, expected) {
+function runtimeDigest(path) {
   const metadata = statSync(path);
   if (!metadata.isFile() || metadata.size === 0 || metadata.size > MAX_EXECUTABLE_BYTES) {
     throw new Error(`Runtime bukan executable reguler dengan ukuran aman: ${path}`);
@@ -22,12 +23,70 @@ export function assertRuntimeDigest(path, expected) {
       if (total > MAX_EXECUTABLE_BYTES) throw new Error("Runtime melebihi batas ukuran aman.");
       hash.update(buffer.subarray(0, count));
     }
-    if (total !== metadata.size || hash.digest("hex") !== expected) {
-      throw new Error(`Checksum runtime tidak cocok: ${path}. Jalankan setup runtime platform ulang sebelum build.`);
-    }
+    if (total !== metadata.size) throw new Error(`Runtime berubah saat diperiksa: ${path}`);
+    return hash.digest("hex");
   } finally {
     closeSync(file);
   }
+}
+
+export function assertRuntimeDigest(path, expected) {
+  if (runtimeDigest(path) !== expected) {
+    throw new Error(`Checksum runtime tidak cocok: ${path}. Jalankan setup runtime platform ulang sebelum build.`);
+  }
+}
+
+const WHISPER_RECEIPT = ".whisper-pin";
+
+function whisperFiles(directory) {
+  return readdirSync(directory).filter((name) => name !== WHISPER_RECEIPT && name !== ".gitkeep").sort();
+}
+
+export function writeWhisperReceipt(directory, revision) {
+  if (revision !== runtimePins.whisper.unixSourceRevision) throw new Error("Revisi build Whisper tidak cocok.");
+  const files = Object.fromEntries(whisperFiles(directory).map((name) => [name, runtimeDigest(join(directory, name))]));
+  writeFileSync(join(directory, WHISPER_RECEIPT), JSON.stringify({ revision, files }), { flag: "wx" });
+}
+
+export function verifyWhisperRuntime(root, platform) {
+  for (const backend of platform === "macos" ? ["cpu", "metal"] : ["cpu"]) {
+    const directory = join(root, backend);
+    let expected = runtimePins.whisper.windowsCpuFiles;
+    if (platform !== "windows") {
+      const receipt = join(directory, WHISPER_RECEIPT);
+      const metadata = lstatSync(receipt, { throwIfNoEntry: false });
+      if (!metadata?.isFile() || metadata.size > 16384) {
+        throw new Error(`Pin build Whisper ${backend} tidak tersedia. Jalankan setup runtime ulang.`);
+      }
+      const parsed = JSON.parse(readFileSync(receipt, "utf8"));
+      if (parsed.revision !== runtimePins.whisper.unixSourceRevision || !parsed.files || typeof parsed.files !== "object") {
+        throw new Error(`Pin build Whisper ${backend} tidak valid. Jalankan setup runtime ulang.`);
+      }
+      expected = parsed.files;
+    }
+    const names = whisperFiles(directory);
+    if (names.join("\n") !== Object.keys(expected).sort().join("\n")) {
+      throw new Error(`Inventaris runtime Whisper ${backend} tidak cocok. Jalankan setup runtime ulang.`);
+    }
+    for (const name of names) assertRuntimeDigest(join(directory, name), expected[name]);
+  }
+}
+
+function isMainModule(entryPath) {
+  if (!entryPath) return false;
+  try {
+    return realpathSync(entryPath) === realpathSync(fileURLToPath(import.meta.url));
+  } catch (error) {
+    // Imports from stdin (`node -`) have no entry file to resolve.
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+    throw error;
+  }
+}
+
+if (isMainModule(process.argv[1])) {
+  const [command, directory, revision] = process.argv.slice(2);
+  if (command !== "record-whisper" || !directory || !revision) throw new Error("Argumen receipt Whisper tidak valid.");
+  writeWhisperReceipt(directory, revision);
 }
 
 export function verifyPinnedYtDlp(root, platform) {

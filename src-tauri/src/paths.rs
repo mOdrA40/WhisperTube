@@ -197,17 +197,17 @@ fn collect_runtime_files(
         crate::io_cancel::check(cancelled)?;
         let entry = entry.map_err(|e| format!("Gagal membaca entry runtime: {e}"))?;
         let path = entry.path();
-        let file_type = entry
-            .file_type()
+        let metadata = entry
+            .metadata()
             .map_err(|e| format!("Gagal membaca tipe file runtime: {e}"))?;
-        if file_type.is_symlink() {
+        if crate::durable::is_link(&metadata) {
             return Err("Runtime berisi symbolic link yang tidak diizinkan.".into());
         }
-        if file_type.is_dir() {
+        if metadata.is_dir() {
             collect_runtime_files(root, &path, files, cancelled)?;
             continue;
         }
-        if !file_type.is_file()
+        if !metadata.is_file()
             || path.file_name().and_then(|name| name.to_str()) == Some(RUNTIME_MANIFEST_NAME)
             || path.file_name().and_then(|name| name.to_str()) == Some("runtime-manifest.json.tmp")
         {
@@ -389,7 +389,7 @@ fn cleanup_stale_entries(
                 continue;
             }
         };
-        if metadata.file_type().is_symlink()
+        if crate::durable::is_link(&metadata)
             || (directories && !metadata.is_dir())
             || (!directories && !metadata.is_file())
         {
@@ -410,7 +410,7 @@ fn cleanup_stale_entries(
             continue;
         }
         let result = fs::symlink_metadata(&path).and_then(|metadata| {
-            if metadata.file_type().is_symlink()
+            if crate::durable::is_link(&metadata)
                 || (directories && !metadata.is_dir())
                 || (!directories && !metadata.is_file())
             {
@@ -447,6 +447,7 @@ fn owned_temp_directory(name: &str) -> bool {
             "whispertube-metal-probe-",
             "whispertube-vulkan-probe-",
             "whispertube-media-probe-",
+            "whispertube-audio-snapshot-",
         ],
     )
 }
@@ -510,7 +511,7 @@ pub fn clear_invalid_runtime_destination(
 
     let metadata = fs::symlink_metadata(destination)
         .map_err(|error| format!("Gagal memeriksa runtime lama yang tidak valid: {error}"))?;
-    if metadata.file_type().is_symlink() {
+    if crate::durable::is_link(&metadata) {
         return Err(
             "Runtime lama tidak valid berupa symbolic link dan tidak dapat diganti otomatis."
                 .into(),

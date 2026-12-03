@@ -397,10 +397,8 @@ mod windows {
                         return Err(io::Error::last_os_error());
                     }
                     let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
-                    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-                        return Err(io::Error::last_os_error());
-                    }
-                    return Ok(());
+                    let previous_count = unsafe { ResumeThread(thread.as_raw_handle()) };
+                    return validate_resume_count(previous_count);
                 }
                 entry.size = size_of::<ThreadEntry>() as u32;
                 found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
@@ -417,6 +415,25 @@ mod windows {
                     io::Error::last_os_error()
                 );
             }
+        }
+    }
+
+    fn validate_resume_count(previous_count: u32) -> io::Result<()> {
+        match previous_count {
+            1 => Ok(()),
+            u32::MAX => Err(io::Error::last_os_error()),
+            count => Err(io::Error::other(format!(
+                "Thread utama child tidak dalam kondisi suspend yang diharapkan ({count})."
+            ))),
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_the_expected_suspend_count_is_accepted() {
+        assert!(validate_resume_count(1).is_ok());
+        for unexpected in [0, 2, u32::MAX] {
+            assert!(validate_resume_count(unexpected).is_err());
         }
     }
 }

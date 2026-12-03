@@ -130,6 +130,9 @@ export function ControlsCard({
       !computeTargetOptions.some((option) => option.value === "metal")) {
     computeTargetOptions.push({ value: "metal", label: "Apple Metal" });
   }
+  if (!computeTargetOptions.some((option) => option.value === computeTargetId)) {
+    computeTargetOptions.push({ value: computeTargetId, label: t("controls.selectedDeviceUnavailable"), disabled: true });
+  }
   const memoryRequirementKey: "controls.cudaRequirement" | "controls.memoryEstimate" =
     computeTargetId.startsWith("cuda") ||
     (computeTargetId === "auto" && system?.cudaInstallable && system.cudaEngine &&

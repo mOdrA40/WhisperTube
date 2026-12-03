@@ -56,7 +56,6 @@
     "createUpdaterArtifacts": false,
     "targets": "all",
     "resources": [
-      "runtime/**/*",
       "../LICENSE",
       "../THIRD_PARTY_NOTICES.md"
     ],

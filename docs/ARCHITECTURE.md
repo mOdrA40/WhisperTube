@@ -431,9 +431,11 @@ Downloaded model files are SHA-256 verified before use. Windows can reuse this
 result for the same expected hash and unchanged file identity, size and timestamps.
 A data reset clears the cache. Unix verifies the model hash on every use.
 Local audio uses a SHA-256 content hash on Unix and when Windows cannot provide
-a usable file identity. To resume a Unix job keyed by file metadata, inspect the
-source again. On the first attempt, the pipeline normalizes it and compares its
-PCM samples with the saved WAV. A match reuses the saved WAV and eligible
+a usable file identity. On Unix, normalization uses a hashed copy-on-write
+snapshot when the filesystem supports cloning. Otherwise, a fresh decode checks
+the source hash before and after conversion. To resume a Unix job keyed by file
+metadata, inspect the source again. On the first attempt, the pipeline normalizes
+it and compares its PCM samples with the saved WAV. A match reuses the saved WAV and eligible
 checkpoints from v0.2.1 through v0.2.5. The migrated cache uses the current
 source identity, so subsequent retries can skip normalization.
 Accelerator inference probes use the same verifier: an invalid model is skipped
@@ -516,14 +518,15 @@ For cross-vendor stability, Vulkan child processes disable the optional
 cooperative-matrix shader path and flash attention. This avoids known driver
 paths that can be exposed by some AMD devices but fail during inference.
 
-Qwen's backend contract is separate. Its catalog advertises Auto/CPU/CUDA on
-Windows and Linux x64, Auto/CPU/Metal on Apple Silicon, and Auto/CPU on Intel
-macOS and Linux ARM64. Vulkan is not exposed by the worker integration even
+Qwen's backend contract is separate. WhisperTube advertises Auto/CPU/CUDA on
+Windows x64, Auto/CPU/Metal on Apple Silicon, and Auto/CPU on Intel macOS
+and Linux. Vulkan is not exposed by the worker integration even
 when an upstream archive name mentions it. CUDA selection additionally requires
 compatible NVIDIA driver/VRAM telemetry, a verified existing Whisper CUDA
 runtime for its shared libraries, and compute capability of at least 7.5.
-The application's CUDA installer is Windows x64 only; the Linux catalog entry
-alone does not establish a usable shipping CUDA installation. Qwen Metal uses
+The application's CUDA installer is Windows x64 only. The upstream Linux x64
+archive includes CUDA support, but Linux CUDA requires separately provisioned
+and verified loader dependencies. Qwen Metal uses
 its own native runtime and does not require the Whisper Metal accelerator pack.
 Qwen Auto tries the visible CUDA candidates in free-VRAM order, checking VRAM
 and compute capability for each before choosing CPU if none qualify; on Apple
@@ -536,12 +539,24 @@ before accepting inference output.
 
 ## Browser and cookie handling
 
+Media URLs are checked against the supported platform allowlist before
+yt-dlp starts. Inspection and download resolve short links from Reddit (including
+`/r/<subreddit>/s/<token>`), Instagram (m.instagram.com, `/share/p/<token>`,
+and `/share/reel/<token>`), Pinterest, Facebook (fb.watch, `/share/p/<token>`,
+`/share/r/<token>`, and `/share/v/<token>`), and Bilibili (b23.tv) through a
+bounded chain of HTTPS redirects within the same platform.
+Inspection and download disable external extractor plugins and the generic
+extractor. Platform extractors still use their CDN endpoints and redirects
+according to yt-dlp's networking rules.
+
 The user can provide a Netscape-format cookies.txt file. WhisperTube validates
 the opened handle's regular-file type and size and copies the file into
 cookie-jars/<uuid>/cookies.txt in bounded, cancellable blocks. On Unix the
 source is opened with O_NONBLOCK before handle validation, so a FIFO without
 a writer is rejected instead of hanging during open.
-Only the internal copy is passed to local yt-dlp, which may update it.
+The short-link resolver reads the internal copy and sends unexpired cookies
+whose domain and path match each validated HTTPS request. The same copy is
+passed to local yt-dlp, which may update it.
 Normal completion removes the copy; startup removes stale copies left by a
 crash. Reset and Windows uninstall with data removal also remove internal jars
 without touching the original export or the WebView profile. Browser

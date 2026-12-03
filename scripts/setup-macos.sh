@@ -164,6 +164,8 @@ build_engine "$WORK/build-metal" "$STAGED_METAL" ON
 rm -rf "$WORK/build-cpu" "$WORK/build-metal" "$WORK/whisper.cpp"
 "$STAGED_CPU/whisper-cli" --version >/dev/null
 "$STAGED_METAL/whisper-cli" --version >/dev/null
+node "$ROOT/scripts/runtime-integrity.mjs" record-whisper "$STAGED_CPU" "$actual_whisper_commit"
+node "$ROOT/scripts/runtime-integrity.mjs" record-whisper "$STAGED_METAL" "$actual_whisper_commit"
 activate_runtime "$STAGED_CPU" "$CPU"
 STAGED_CPU=""
 activate_runtime "$STAGED_METAL" "$METAL"

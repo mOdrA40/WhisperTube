@@ -4,7 +4,9 @@
 mod runtime;
 mod worker;
 
-pub use runtime::{ensure_runtime, installed, library_path, snapshot, supported_backends};
+pub use runtime::{
+    advertised_backends, ensure_runtime, installed, library_path, snapshot, supported_backends,
+};
 pub use worker::worker_entry;
 
 pub const MODEL_ID: &str = "qwen3-asr-1.7b-q8_0";

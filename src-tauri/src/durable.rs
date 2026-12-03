@@ -130,7 +130,7 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn remove_directory_acl(directory: &fs::File) -> io::Result<()> {
+pub(crate) fn remove_directory_acl(directory: &fs::File) -> io::Result<()> {
     use std::{ffi::c_void, os::fd::AsRawFd};
     unsafe extern "C" {
         fn acl_init(count: i32) -> *mut c_void;

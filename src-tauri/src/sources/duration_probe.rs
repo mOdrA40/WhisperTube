@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{atomic::AtomicBool, Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::AppHandle;
 
@@ -12,7 +12,9 @@ use super::{run_output_limited, validate_media_duration};
 
 const MAX_PROBE_BYTES: usize = 32 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45);
-const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const QUICK_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const FULL_PROBE_TIMEOUT: Duration = Duration::from_secs(600);
+const PROBE_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct ProbeDirectory(PathBuf);
 
@@ -71,11 +73,30 @@ impl DurationProgress {
     }
 }
 
+struct ProbeInactivity {
+    last_advance: Instant,
+    highest_micros: u64,
+}
+
+impl ProbeInactivity {
+    fn observe(&mut self, now: Instant, micros: Option<u64>) {
+        if let Some(micros) = micros.filter(|&micros| micros > self.highest_micros) {
+            self.highest_micros = micros;
+            self.last_advance = now;
+        }
+    }
+
+    fn expired(&self, now: Instant, limit: Duration) -> bool {
+        now.duration_since(self.last_advance) >= limit
+    }
+}
+
 fn run_audio_probe(
     command: &mut Command,
     active_pid: &Arc<Mutex<Option<u32>>>,
     cancelled: &Arc<AtomicBool>,
     timeout: Duration,
+    inactivity_timeout: Duration,
 ) -> Result<(std::process::ExitStatus, String, DurationProgress), String> {
     use crate::process::{ActiveProcessGuard, OutputEvent, OutputLines, OutputStream};
 
@@ -83,6 +104,10 @@ fn run_audio_probe(
     let mut progress = DurationProgress::default();
     let mut stderr = Vec::new();
     let mut active = None;
+    let mut inactivity = ProbeInactivity {
+        last_advance: Instant::now(),
+        highest_micros: 0,
+    };
     let status = crate::process::run_piped(
         command,
         Some(timeout),
@@ -98,6 +123,7 @@ fn run_audio_probe(
                     // progress output must not limit how long decoding can run.
                     lines.push(bytes, |line| {
                         progress.line(&line);
+                        inactivity.observe(Instant::now(), progress.micros);
                         Ok(())
                     })?;
                 }
@@ -106,6 +132,9 @@ fn run_audio_probe(
                         .len()
                         .min(super::MAX_METADATA_STDERR_BYTES.saturating_sub(stderr.len()));
                     stderr.extend_from_slice(&bytes[..retained]);
+                }
+                OutputEvent::Tick if inactivity.expired(Instant::now(), inactivity_timeout) => {
+                    return Err("Probe audio berhenti maju sebelum selesai.".into());
                 }
                 OutputEvent::Tick => {}
             }
@@ -131,7 +160,7 @@ pub(crate) fn probe_local_duration(
     active_pid: &Arc<Mutex<Option<u32>>>,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<f64, String> {
-    probe_duration(ffmpeg, media, active_pid, cancelled, LOCAL_PROBE_TIMEOUT)
+    probe_duration(ffmpeg, media, active_pid, cancelled, FULL_PROBE_TIMEOUT)
 }
 
 pub(super) fn probe_duration(
@@ -155,7 +184,7 @@ pub(crate) fn probe_import_duration(
         media,
         active_pid,
         cancelled,
-        Duration::from_secs(600),
+        FULL_PROBE_TIMEOUT,
         true,
     )
 }
@@ -192,8 +221,13 @@ fn probe_audio(
             .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-t"])
             .arg((crate::transcription::MAX_MEDIA_DURATION_SECONDS + 1.0).to_string())
             .args(["-f", "null", "-"]);
-        let (status, stderr, progress) =
-            run_audio_probe(&mut command, active_pid, cancelled, timeout)?;
+        let (status, stderr, progress) = run_audio_probe(
+            &mut command,
+            active_pid,
+            cancelled,
+            timeout,
+            PROBE_INACTIVITY_TIMEOUT,
+        )?;
         if !status.success() {
             if !recovering && allow_recovery && super::local::can_recover_mp3(media, &stderr) {
                 continue;
@@ -252,8 +286,8 @@ fn recover_with_tools(
     )?;
     let mut command = Command::new(yt_dlp);
     command
+        .args(super::YT_DLP_EXTRACTOR_ARGS)
         .args([
-            "--ignore-config",
             "--no-playlist",
             "--no-warnings",
             "--no-progress",
@@ -289,7 +323,7 @@ fn recover_with_tools(
     let media = directory.0.join("media");
     fs::write(&media, output.stdout)
         .map_err(|error| format!("Gagal menulis media probe: {error}"))?;
-    probe_local_duration(ffmpeg, &media, active_pid, cancelled)
+    probe_duration(ffmpeg, &media, active_pid, cancelled, QUICK_PROBE_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -342,11 +376,37 @@ mod tests {
             .env("WHISPERTUBE_DURATION_PROGRESS_CHILD", "1");
         let tracker = Arc::new(Mutex::new(None));
         let token = Arc::new(AtomicBool::new(false));
-        let (status, _, progress) =
-            run_audio_probe(&mut command, &tracker, &token, Duration::from_secs(10)).unwrap();
+        let (status, _, progress) = run_audio_probe(
+            &mut command,
+            &tracker,
+            &token,
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         assert!(status.success());
         assert_eq!(progress.duration(), Ok(61.97));
         assert_eq!(*tracker.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn probe_allows_longer_decodes_only_while_time_advances() {
+        let start = Instant::now();
+        let mut inactivity = ProbeInactivity {
+            last_advance: start,
+            highest_micros: 0,
+        };
+        let limit = PROBE_INACTIVITY_TIMEOUT;
+        for seconds in [10, 20, 30, 40] {
+            let now = start + Duration::from_secs(seconds);
+            assert!(!inactivity.expired(now, limit));
+            inactivity.observe(now, Some(seconds * 1_000_000));
+        }
+        inactivity.observe(start + Duration::from_secs(50), Some(40_000_000));
+        inactivity.observe(start + Duration::from_secs(60), Some(39_000_000));
+        inactivity.observe(start + Duration::from_secs(65), None);
+        assert!(inactivity.expired(start + Duration::from_secs(70), limit));
+        assert!(FULL_PROBE_TIMEOUT > limit);
     }
 
     #[test]

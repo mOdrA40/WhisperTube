@@ -28,7 +28,13 @@ fn list_in(root: &Path, committed: &HashSet<PathBuf>) -> Result<Vec<JobCacheEntr
     let root = history::canonical_jobs_root(root)?;
     let mut items = Vec::new();
     for entry in fs::read_dir(&root).map_err(|e| format!("Gagal membaca cache storage: {e}"))? {
-        let entry = entry.map_err(|e| format!("Gagal membaca cache job: {e}"))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                eprintln!("WhisperTube: gagal membaca satu entri cache job: {error}");
+                continue;
+            }
+        };
         let id = entry.file_name().to_string_lossy().into_owned();
         if uuid::Uuid::parse_str(&id).is_err() {
             continue;
@@ -52,9 +58,19 @@ fn list_in(root: &Path, committed: &HashSet<PathBuf>) -> Result<Vec<JobCacheEntr
                 None
             }
         };
-        let modified = fs::metadata(&directory)
+        let timestamp = fs::metadata(&directory)
             .and_then(|metadata| metadata.modified())
-            .map_err(|e| format!("Gagal membaca waktu cache job: {e}"))?;
+            .map_err(|e| format!("Gagal membaca waktu cache job: {e}"))
+            .and_then(|modified| {
+                history::utc_timestamp(modified).map(|timestamp| (modified, timestamp))
+            });
+        let (modified, modified_at) = match timestamp {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("WhisperTube cache entry skipped ({id}): {error}");
+                continue;
+            }
+        };
         items.push((
             modified,
             JobCacheEntry {
@@ -62,7 +78,7 @@ fn list_in(root: &Path, committed: &HashSet<PathBuf>) -> Result<Vec<JobCacheEntr
                 title,
                 source_url,
                 bytes,
-                modified_at: history::utc_timestamp(modified)?,
+                modified_at,
             },
         ));
     }

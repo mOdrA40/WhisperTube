@@ -29,10 +29,44 @@ pub(crate) fn local_source(path: &Path) -> Result<(PathBuf, String), String> {
 
 // Include file identity in cache/checkpoint keys so replacing a recording at the
 // same path cannot silently reuse an older transcript.
+#[cfg(test)]
 fn local_source_cancelable(
     path: &Path,
     cancelled: &AtomicBool,
 ) -> Result<(PathBuf, String), String> {
+    let (input, source) = prepare_local_source(path, cancelled, false)?;
+    Ok((input.original_path, source))
+}
+
+pub(crate) struct LocalAudioInput {
+    original_path: PathBuf,
+    snapshot: Option<(tempfile::TempDir, PathBuf)>,
+}
+
+impl LocalAudioInput {
+    pub(crate) fn decode_path(&self) -> &Path {
+        self.snapshot
+            .as_ref()
+            .map_or(&self.original_path, |(_, path)| path)
+    }
+
+    pub(crate) fn verify_after_decode(
+        &self,
+        source: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        if self.snapshot.is_none() {
+            local_path_cancelable(source, cancelled)?;
+        }
+        crate::io_cancel::check(cancelled)
+    }
+}
+
+fn prepare_local_source(
+    path: &Path,
+    cancelled: &AtomicBool,
+    prefer_snapshot: bool,
+) -> Result<(LocalAudioInput, String), String> {
     crate::io_cancel::check(cancelled)?;
     if !path.is_absolute() {
         return Err("Pilih path audio absolut.".into());
@@ -81,14 +115,112 @@ fn local_source_cancelable(
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|e| format!("Waktu file audio tidak valid: {e}"))?;
     let mut url = Url::from_file_path(&path).map_err(|()| "Path audio tidak valid.")?;
-    let identity = source_identity(&file, &metadata, cancelled)?;
+    let extension = extension.to_ascii_lowercase();
+    let mut input = LocalAudioInput {
+        original_path: path,
+        snapshot: None,
+    };
+    let identity = if let Some((directory, snapshot_path, snapshot)) = prefer_snapshot
+        .then(|| try_decode_snapshot(&file, &extension))
+        .flatten()
+    {
+        let snapshot_metadata = snapshot
+            .metadata()
+            .map_err(|e| format!("Gagal membaca snapshot audio: {e}"))?;
+        let after = file
+            .metadata()
+            .map_err(|e| format!("Gagal memeriksa ulang file audio: {e}"))?;
+        if snapshot_metadata.len() != metadata.len()
+            || after.len() != metadata.len()
+            || after.modified().ok() != metadata.modified().ok()
+            || crate::runtime_snapshot::file_identity(&file, &after)
+                != crate::runtime_snapshot::file_identity(&file, &metadata)
+        {
+            return Err("File audio berubah saat membuat snapshot. Pilih ulang file audio.".into());
+        }
+        input.snapshot = Some((directory, snapshot_path));
+        source_content_hash(&snapshot, &snapshot_metadata, cancelled)?
+    } else {
+        source_identity(&file, &metadata, cancelled)?
+    };
     url.set_query(Some(&format!(
         "size={}&modified={}&identity={}",
         metadata.len(),
         modified.as_nanos(),
         identity
     )));
-    Ok((path, url.into()))
+    Ok((input, url.into()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn create_snapshot_directory() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+
+    tempfile::Builder::new()
+        .prefix(&format!(
+            "whispertube-audio-snapshot-{}",
+            uuid::Uuid::new_v4()
+        ))
+        .rand_bytes(0)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+#[cfg(target_os = "linux")]
+fn create_snapshot_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+fn try_decode_snapshot(
+    file: &std::fs::File,
+    extension: &str,
+) -> Option<(tempfile::TempDir, PathBuf, std::fs::File)> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::fd::AsRawFd;
+        let directory = create_snapshot_directory().ok()?;
+        let name = format!("input.{extension}");
+        let path = directory.path().join(&name);
+        #[cfg(target_os = "linux")]
+        {
+            let target = create_snapshot_file(&path).ok()?;
+            // SAFETY: both descriptors remain open, and FICLONE copies data into a new private file.
+            if unsafe { libc::ioctl(target.as_raw_fd(), libc::FICLONE, file.as_raw_fd()) } != 0 {
+                return None;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let target = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(directory.path())
+                .ok()?;
+            crate::durable::remove_directory_acl(&target).ok()?;
+            let name = std::ffi::CString::new(name).ok()?;
+            // SAFETY: descriptors and the NUL-terminated relative name remain live.
+            if unsafe { libc::fclonefileat(file.as_raw_fd(), target.as_raw_fd(), name.as_ptr(), 0) }
+                != 0
+            {
+                return None;
+            }
+        }
+        let snapshot = std::fs::File::open(&path).ok()?;
+        Some((directory, path, snapshot))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (file, extension);
+        None
+    }
 }
 
 fn source_identity(
@@ -136,6 +268,14 @@ pub(crate) fn local_path_cancelable(
     source: &str,
     cancelled: &AtomicBool,
 ) -> Result<Option<PathBuf>, String> {
+    Ok(verified_local_input(source, cancelled, false)?.map(|input| input.original_path))
+}
+
+pub(crate) fn verified_local_input(
+    source: &str,
+    cancelled: &AtomicBool,
+    prefer_snapshot: bool,
+) -> Result<Option<LocalAudioInput>, String> {
     crate::io_cancel::check(cancelled)?;
     let Ok(url) = Url::parse(source) else {
         return Ok(None);
@@ -150,11 +290,11 @@ pub(crate) fn local_path_cancelable(
         return Err("Audio harus berada pada filesystem lokal.".into());
     }
     let path = url.to_file_path().map_err(|()| "Path audio tidak valid.")?;
-    let (path, expected) = local_source_cancelable(&path, cancelled)?;
+    let (input, expected) = prepare_local_source(&path, cancelled, prefer_snapshot)?;
     if expected != source {
         return Err("File audio berubah sejak dipilih. Pilih ulang file audio.".into());
     }
-    Ok(Some(path))
+    Ok(Some(input))
 }
 
 #[cfg(test)]
@@ -180,7 +320,7 @@ pub(crate) fn inspect(
     active_pid: &Arc<Mutex<Option<u32>>>,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<VideoMetadata, String> {
-    let (path, source) = local_source_cancelable(path, cancelled)?;
+    let (input, source) = prepare_local_source(path, cancelled, true)?;
     let cached = match crate::transcription::cached_local_duration(app, &source, cancelled) {
         Ok(cached) => cached,
         Err(error) if crate::io_cancel::is_cancellation_error(&error) => return Err(error),
@@ -191,19 +331,23 @@ pub(crate) fn inspect(
     };
     let (duration, audio_recovered) = match cached {
         Some(cached) => cached,
-        None => super::duration_probe::probe_import_duration(
-            &tool_path(app, "ffmpeg")?,
-            &path,
-            active_pid,
-            cancelled,
-        )?,
+        None => {
+            let result = super::duration_probe::probe_import_duration(
+                &tool_path(app, "ffmpeg")?,
+                input.decode_path(),
+                active_pid,
+                cancelled,
+            )?;
+            input.verify_after_decode(&source, cancelled)?;
+            result
+        }
     };
-    // Detect replacement during inspection as well as before transcription.
-    local_path_cancelable(&source, cancelled)?;
+    crate::io_cancel::check(cancelled)?;
     Ok(VideoMetadata {
         audio_recovered,
         id: source.clone(),
-        title: path
+        title: input
+            .original_path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
@@ -219,6 +363,37 @@ pub(crate) fn inspect(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn audio_snapshot_staging_is_created_without_group_or_other_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = super::create_snapshot_directory().unwrap();
+        let mode = directory.path().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+
+        #[cfg(target_os = "linux")]
+        {
+            // Exercise the real destination even on filesystems without FICLONE.
+            let file = super::create_snapshot_file(&directory.path().join("input.wav")).unwrap();
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn cloned_audio_stays_identical_after_the_original_is_rewritten() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original.wav");
+        std::fs::write(&original, b"original audio").unwrap();
+        let file = std::fs::File::open(&original).unwrap();
+        let Some((_staging, snapshot, _file)) = super::try_decode_snapshot(&file, "wav") else {
+            // The production path falls back to full verification on filesystems without clone support.
+            return;
+        };
+        std::fs::write(&original, b"modified audio").unwrap();
+        assert_eq!(std::fs::read(snapshot).unwrap(), b"original audio");
+    }
     use super::*;
 
     #[test]

@@ -173,6 +173,7 @@ fi
 rm -rf "$WORK/build" "$WORK/whisper.cpp"
 "$STAGED_CPU/whisper-cli" --version >/dev/null
 
+node "$ROOT/scripts/runtime-integrity.mjs" record-whisper "$STAGED_CPU" "$actual_whisper_commit"
 activate_runtime "$STAGED_CPU" "$CPU"
 STAGED_CPU=""
 

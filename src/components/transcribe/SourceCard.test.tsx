@@ -4,6 +4,18 @@ import { I18nProvider } from "../../i18n";
 import { SourceCard } from "./SourceCard";
 
 describe("SourceCard", () => {
+  it("waits until IME composition is complete before inspecting a URL on Enter", () => {
+    const onInspect = vi.fn();
+    render(<I18nProvider><SourceCard url="https://www.youtube.com/watch?v=test" busy={false}
+      inspecting={false} cancelling={false} hasResult={false} metadata={null} onUrlChange={vi.fn()}
+      onInspect={onInspect} onCancel={vi.fn()} onClear={vi.fn()} onOpenSettings={vi.fn()} /></I18nProvider>);
+    const input = screen.getByRole("textbox", { name: "Video URL" });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(onInspect).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter", isComposing: false });
+    expect(onInspect).toHaveBeenCalledOnce();
+  });
+
   it("discloses recovered MP3 audio before transcription", () => {
     render(<I18nProvider><SourceCard url="" busy={false} inspecting={false} cancelling={false} hasResult={false}
       metadata={{ id: "local", title: "recording.mp3", channel: "Local audio", duration: 60, thumbnail: null,

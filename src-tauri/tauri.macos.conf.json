@@ -1,0 +1,5 @@
+{
+  "bundle": {
+    "resources": ["runtime/macos/**/*", "../LICENSE", "../THIRD_PARTY_NOTICES.md"]
+  }
+}

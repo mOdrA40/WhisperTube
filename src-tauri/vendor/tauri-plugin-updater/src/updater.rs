@@ -154,19 +154,12 @@ pub type OnBeforeRequest = Arc<dyn Fn(ClientBuilder) -> ClientBuilder + Send + S
 /// It receives the current application version and the remote release,
 /// and returns `true` when the release should be treated as an update.
 pub type VersionComparator = Arc<dyn Fn(Version, RemoteRelease) -> bool + Send + Sync>;
-#[cfg(target_os = "macos")]
-type MainThreadClosure = Box<dyn FnOnce() + Send + Sync + 'static>;
-#[cfg(target_os = "macos")]
-type RunOnMainThread = Arc<dyn Fn(MainThreadClosure) -> tauri::Result<()> + Send + Sync + 'static>;
-
 // TODO: Move more fields to this in v3 if we can mark those fields non `pub`
 /// Updater context shared between [`UpdaterBuilder`], [`Updater`] and [`Update`]
 #[derive(Clone)]
 struct UpdaterContext {
     config: Config,
     configure_client: Option<OnBeforeRequest>,
-    #[cfg(target_os = "macos")]
-    run_on_main_thread: RunOnMainThread,
     /// App name, used for creating named tempfiles
     #[cfg(windows)]
     app_name: String,
@@ -199,11 +192,6 @@ pub struct UpdaterBuilder {
 
 impl UpdaterBuilder {
     pub(crate) fn new<R: Runtime>(app: &AppHandle<R>, config: crate::Config) -> Self {
-        #[cfg(target_os = "macos")]
-        let run_on_main_thread = {
-            let app_ = app.clone();
-            Arc::new(move |f| app_.run_on_main_thread(f))
-        };
         Self {
             context: UpdaterContext {
                 #[cfg(windows)]
@@ -214,8 +202,6 @@ impl UpdaterBuilder {
                     .unwrap_or_default(),
                 config,
                 configure_client: None,
-                #[cfg(target_os = "macos")]
-                run_on_main_thread,
                 #[cfg(windows)]
                 app_name: app.package_info().name.clone(),
                 #[cfg(windows)]
@@ -612,7 +598,7 @@ impl Updater {
                 .await;
 
             match response {
-                Ok(res) => {
+                Ok(mut res) => {
                     if res.status().is_success() {
                         // no updates found!
                         if StatusCode::NO_CONTENT == res.status() {
@@ -620,14 +606,23 @@ impl Updater {
                             return Ok(None);
                         };
 
-                        let update_response: serde_json::Value = res.json().await?;
-                        log::debug!("update response: {update_response:?}");
+                        const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+                        let mut body = Vec::new();
+                        while let Some(chunk) = res.chunk().await? {
+                            if chunk.len() > MAX_MANIFEST_BYTES - body.len() {
+                                return Err(Error::Network(
+                                    "update manifest exceeds the size limit".into(),
+                                ));
+                            }
+                            body.extend_from_slice(&chunk);
+                        }
+                        let update_response: serde_json::Value = serde_json::from_slice(&body)?;
                         raw_json = Some(update_response.clone());
                         match serde_json::from_value::<RemoteRelease>(update_response)
                             .map_err(Into::into)
                         {
                             Ok(release) => {
-                                log::debug!("parsed release response {release:?}");
+                                log::debug!("parsed update manifest");
                                 last_error = None;
                                 remote_release = Some(release);
                                 // we found a release, break the loop
@@ -1212,8 +1207,7 @@ impl Update {
     ///
     fn install_inner(&self, bytes: &[u8]) -> Result<()> {
         match installer_for_bundle_type(bundle_type()) {
-            Some(Installer::Deb) => self.install_deb(bytes),
-            Some(Installer::Rpm) => self.install_rpm(bytes),
+            Some(Installer::Deb | Installer::Rpm) => Err(Error::TrustedPackageInstallerRequired),
             _ => self.install_appimage(bytes),
         }
     }
@@ -1325,153 +1319,6 @@ impl Update {
             Box::new(|| self.extract_path.parent().map(Path::to_path_buf)),
         ]
     }
-
-    fn install_deb(&self, bytes: &[u8]) -> Result<()> {
-        // First verify the bytes are actually a .deb package
-        if !infer::archive::is_deb(bytes) {
-            log::warn!("update is not a valid deb package");
-            return Err(Error::InvalidUpdaterFormat);
-        }
-
-        self.try_tmp_locations(bytes, "dpkg", "-i", "deb")
-    }
-
-    fn install_rpm(&self, bytes: &[u8]) -> Result<()> {
-        // First verify the bytes are actually a .rpm package
-        if !infer::archive::is_rpm(bytes) {
-            return Err(Error::InvalidUpdaterFormat);
-        }
-        self.try_tmp_locations(bytes, "rpm", "-U", "rpm")
-    }
-
-    fn try_tmp_locations(
-        &self,
-        bytes: &[u8],
-        install_cmd: &str,
-        install_arg: &str,
-        package_extension: &str,
-    ) -> Result<()> {
-        // Try writing to multiple temp locations until one succeeds
-        for tmp_dir_location in self.tmp_dir_locations() {
-            let Some(path) = tmp_dir_location() else {
-                continue;
-            };
-            let prefix = format!("tauri_{package_extension}_update");
-            if let Ok(tmp_dir) = tempfile::Builder::new().prefix(&prefix).tempdir_in(path) {
-                let pkg_path = tmp_dir.path().join(format!("package.{package_extension}"));
-
-                // Try writing the .deb / .rpm file
-                if std::fs::write(&pkg_path, bytes).is_ok() {
-                    // If write succeeds, proceed with installation
-                    return self.try_install_with_privileges(&pkg_path, install_cmd, install_arg);
-                }
-                // If write fails, continue to next temp location
-            }
-        }
-
-        // If we get here, all temp locations failed
-        Err(Error::TempDirNotFound)
-    }
-
-    fn try_install_with_privileges(
-        &self,
-        pkg_path: &Path,
-        install_cmd: &str,
-        install_arg: &str,
-    ) -> Result<()> {
-        // 1. First try using pkexec (graphical sudo prompt)
-        if let Ok(status) = std::process::Command::new("pkexec")
-            .arg(install_cmd)
-            .arg(install_arg)
-            .arg(pkg_path)
-            .status()
-            && status.success()
-        {
-            log::debug!("installed {pkg_path:?} with pkexec");
-            return Ok(());
-        }
-
-        // 2. Try zenity or kdialog for a graphical sudo experience
-        if let Ok(password) = self.get_password_graphically()
-            && self.install_with_sudo(pkg_path, &password, install_cmd, install_arg)?
-        {
-            log::debug!("installed {pkg_path:?} with GUI sudo");
-            return Ok(());
-        }
-
-        // 3. Final fallback: terminal sudo
-        let status = std::process::Command::new("sudo")
-            .arg(install_cmd)
-            .arg(install_arg)
-            .arg(pkg_path)
-            .status()?;
-
-        if status.success() {
-            log::debug!("installed {pkg_path:?} with sudo");
-            Ok(())
-        } else {
-            Err(Error::PackageInstallFailed)
-        }
-    }
-
-    fn get_password_graphically(&self) -> Result<String> {
-        // Try zenity first
-        let zenity_result = std::process::Command::new("zenity")
-            .args([
-                "--password",
-                "--title=Authentication Required",
-                "--text=Enter your password to install the update:",
-            ])
-            .output();
-
-        if let Ok(output) = zenity_result
-            && output.status.success()
-        {
-            return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
-        }
-
-        // Fall back to kdialog if zenity fails or isn't available
-        let kdialog_result = std::process::Command::new("kdialog")
-            .args(["--password", "Enter your password to install the update:"])
-            .output();
-
-        if let Ok(output) = kdialog_result
-            && output.status.success()
-        {
-            return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
-        }
-
-        Err(Error::AuthenticationFailed)
-    }
-
-    fn install_with_sudo(
-        &self,
-        pkg_path: &Path,
-        password: &str,
-        install_cmd: &str,
-        install_arg: &str,
-    ) -> Result<bool> {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let mut child = Command::new("sudo")
-            .arg("-S") // read password from stdin
-            .arg(install_cmd)
-            .arg(install_arg)
-            .arg(pkg_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            // Write password to stdin
-            writeln!(stdin, "{password}")?;
-        }
-
-        let status = child.wait()?;
-        Ok(status.success())
-    }
 }
 
 /// MacOS
@@ -1484,163 +1331,184 @@ impl Update {
     /// │          └── ...
     /// └── ...
     fn install_inner(&self, bytes: &[u8]) -> Result<()> {
-        use flate2::read::GzDecoder;
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        install_macos_bundle(bytes, &self.extract_path, None)
+    }
+}
 
-        let cursor = std::io::Cursor::new(bytes);
-        let mut extracted_files: Vec<PathBuf> = Vec::new();
+/// Extract authenticated update bytes into private staging and replace the target bundle.
+/// The caller is responsible for authenticating the bytes and protecting the target path.
+#[cfg(target_os = "macos")]
+pub fn install_macos_bundle(
+    bytes: &[u8],
+    target: &Path,
+    staging_root: Option<&Path>,
+) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-        // The app is moved with renames, which only work within one file system, so the
-        // temp dirs for backup and extraction go on the app's volume: in the system temp
-        // dir when it is there, and next to the app otherwise. If neither is, refuse now
-        // rather than fail after the current app has been moved away. The renames act on
-        // the install path itself, so a symlink there is not followed.
-        let app_dev = std::fs::symlink_metadata(&self.extract_path)?.dev();
-        let tmp_root = [
+    // The app is moved with renames, which only work within one file system, so the
+    // temp dirs for backup and extraction go on the app's volume: in the system temp
+    // dir when it is there, and next to the app otherwise. If neither is, refuse now
+    // rather than fail after the current app has been moved away. The renames act on
+    // the install path itself, so a symlink there is not followed.
+    let app_dev = std::fs::symlink_metadata(target)?.dev();
+    let candidates = match staging_root {
+        Some(root) => [Some(root.to_path_buf()), None],
+        None => [
             Some(std::env::temp_dir()),
-            self.extract_path.parent().map(Path::to_path_buf),
-        ]
+            target.parent().map(Path::to_path_buf),
+        ],
+    };
+    let tmp_root = candidates
         .into_iter()
         .flatten()
-        .find(|dir| dir.metadata().is_ok_and(|m| m.dev() == app_dev))
+        .find(|dir| {
+            dir.metadata()
+                .is_ok_and(|m| m.is_dir() && m.dev() == app_dev)
+        })
         .ok_or(Error::TempDirNotOnSameMountPoint)?;
 
-        let tmp_backup_dir = tempfile::Builder::new()
-            .prefix("tauri_current_app")
-            .tempdir_in(&tmp_root)?;
+    let tmp_backup_dir = tempfile::Builder::new()
+        .prefix("tauri_current_app")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(&tmp_root)?;
 
-        let tmp_extract_dir = tempfile::Builder::new()
-            .prefix("tauri_updated_app")
-            .tempdir_in(&tmp_root)?;
+    let tmp_extract_dir = tempfile::Builder::new()
+        .prefix("tauri_updated_app")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(&tmp_root)?;
 
-        let decoder = GzDecoder::new(cursor);
-        let mut archive = tar::Archive::new(decoder);
+    let staged_bundle = unpack_macos_bundle(bytes, tmp_extract_dir.path())?;
+    // Refresh the bundle timestamp before publication. In a shared install,
+    // the destination name is in an admin-writable directory.
+    let _ = std::process::Command::new("/usr/bin/touch")
+        .arg(&staged_bundle)
+        .status();
 
-        // Extract files to temporary directory
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let collected_path: PathBuf = entry.path()?.iter().skip(1).collect();
-            let extraction_path = tmp_extract_dir.path().join(&collected_path);
-
-            // Ensure parent directories exist
-            if let Some(parent) = extraction_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-
-            if let Err(err) = entry.unpack(&extraction_path) {
-                // Cleanup on error
-                std::fs::remove_dir_all(tmp_extract_dir.path()).ok();
-                return Err(err.into());
-            }
-            extracted_files.push(extraction_path);
+    // Exchange the current app and the new one in a single step where the file
+    // system supports it, so the install path is never empty; the previous app
+    // then sits in the extraction temp dir, which is removed on drop. Where the
+    // swap is not supported, fall back to two renames with a restore on failure.
+    // File systems report that with different errors (`ENOTSUP` on HFS+,
+    // `EOPNOTSUPP`, `ENOSYS` or `EINVAL` elsewhere), so anything but a permission
+    // error, which needs the privileged install instead, gets the fallback.
+    let backup = tmp_backup_dir.path().join("current_app");
+    let moved = match swap_bundle(target, &staged_bundle) {
+        Err(err) if err.kind() != std::io::ErrorKind::PermissionDenied => {
+            log::debug!("cannot swap the app bundles ({err}), moving them instead");
+            replace_bundle(target, &staged_bundle, &backup)
         }
-
-        // The temp dir becomes the installed bundle's root, and tempfile creates it
-        // with mode 0700, which stops every other user of the machine from launching
-        // the updated app.
-        std::fs::set_permissions(
-            tmp_extract_dir.path(),
-            std::fs::Permissions::from_mode(0o755),
-        )?;
-
-        // Exchange the current app and the new one in a single step where the file
-        // system supports it, so the install path is never empty; the previous app
-        // then sits in the extraction temp dir, which is removed on drop. Where the
-        // swap is not supported, fall back to two renames with a restore on failure.
-        // File systems report that with different errors (`ENOTSUP` on HFS+,
-        // `EOPNOTSUPP`, `ENOSYS` or `EINVAL` elsewhere), so anything but a permission
-        // error, which needs the privileged install instead, gets the fallback.
-        let backup = tmp_backup_dir.path().join("current_app");
-        let moved = match swap_bundle(&self.extract_path, tmp_extract_dir.path()) {
-            Err(err) if err.kind() != std::io::ErrorKind::PermissionDenied => {
-                log::debug!("cannot swap the app bundles ({err}), moving them instead");
-                replace_bundle(&self.extract_path, tmp_extract_dir.path(), &backup)
-            }
-            other => other,
-        };
-        let need_authorization = match moved {
-            Ok(()) => false,
-            Err(err)
-                if err.kind() == std::io::ErrorKind::PermissionDenied
-                    && std::fs::symlink_metadata(&backup)
-                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                true
-            }
-            Err(err) => {
-                if let Some(kept) = keep_backup_if_not_restored(
-                    &self.extract_path,
-                    tmp_backup_dir,
-                    &backup,
-                    std::env::home_dir().as_deref(),
-                ) {
-                    log::error!("failed to install the update: {err}");
-                    return Err(Error::PreviousAppNotRestored(kept));
-                }
-                std::fs::remove_dir_all(tmp_extract_dir.path()).ok();
-                return Err(err.into());
-            }
-        };
-
-        if need_authorization {
-            log::debug!("app installation needs admin privileges");
-            // Use AppleScript to swap the bundles, or move them where the file system
-            // cannot swap, with admin privileges: the current app is only deleted once
-            // the new one is in place.
-            let apple_script = format!(
-                "return do shell script {} with administrator privileges",
-                applescript_string(&privileged_install_command(
-                    &self.extract_path,
-                    tmp_extract_dir.path(),
-                    &backup
-                ))
-            );
-
-            let (tx, rx) = std::sync::mpsc::channel();
-            let res = (self.context.run_on_main_thread)(Box::new(move || {
-                let mut script =
-                    osakit::Script::new_from_source(osakit::Language::AppleScript, &apple_script);
-                let result = match script.compile() {
-                    Ok(()) => script.execute().map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
-                };
-                let _ = tx.send(result);
-            }));
-            // `recv` only fails when the closure never ran, which `res` then reports
-            let result = res
-                .map_err(|e| e.to_string())
-                .and_then(|()| rx.recv().map_err(|e| e.to_string())?);
-
-            let output = match result {
-                Ok(output) => output,
-                Err(err) => {
-                    log::error!("failed to move the new app into place: {err}");
-                    if let Some(kept) = keep_backup_if_not_restored(
-                        &self.extract_path,
-                        tmp_backup_dir,
-                        &backup,
-                        std::env::home_dir().as_deref(),
-                    ) {
-                        return Err(Error::PreviousAppNotRestored(kept));
-                    }
-                    std::fs::remove_dir_all(tmp_extract_dir.path()).ok();
-                    return Err(Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "Failed to move the new app into place",
-                    )));
-                }
-            };
-            if let Some(warning) = output.as_str().filter(|warning| !warning.trim().is_empty()) {
-                log::warn!("updated app installed, but previous bundle cleanup failed: {warning}");
-            }
+        other => other,
+    };
+    match moved {
+        Ok(()) => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                && std::fs::symlink_metadata(&backup)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Err(Error::TrustedPackageInstallerRequired);
         }
-
-        let _ = std::process::Command::new("touch")
-            .arg(&self.extract_path)
-            .status();
-
-        Ok(())
+        Err(error) => {
+            if let Some(kept) = keep_backup_if_not_restored(
+                target,
+                tmp_backup_dir,
+                &backup,
+                std::env::home_dir().as_deref(),
+            ) {
+                log::error!("failed to install the update: {error}");
+                return Err(Error::PreviousAppNotRestored(kept));
+            }
+            return Err(error.into());
+        }
     }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn unpack_macos_bundle(bytes: &[u8], staging: &Path) -> Result<PathBuf> {
+    use flate2::read::GzDecoder;
+    use std::{io::Cursor, os::unix::fs::PermissionsExt, path::Component};
+
+    let open_archive = || tar::Archive::new(GzDecoder::new(Cursor::new(bytes)));
+    let mut archive = open_archive();
+    let mut bundle_name = None::<OsString>;
+    let mut symlinks = Vec::new();
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let path = entry.path()?;
+        let mut components = path.components();
+        let root = match components.next() {
+            Some(Component::CurDir) => components.next(),
+            component => component,
+        };
+        let Some(Component::Normal(root)) = root else {
+            return Err(Error::InvalidUpdaterFormat);
+        };
+        if Path::new(root).extension() != Some(std::ffi::OsStr::new("app"))
+            || bundle_name
+                .as_deref()
+                .is_some_and(|expected| expected != root)
+        {
+            return Err(Error::InvalidUpdaterFormat);
+        }
+        bundle_name.get_or_insert_with(|| root.to_owned());
+        let mut depth = 0;
+        for component in components {
+            if !matches!(component, Component::Normal(_)) {
+                return Err(Error::InvalidUpdaterFormat);
+            }
+            depth += 1;
+        }
+        let entry_type = entry.header().entry_type();
+        if depth == 0 && !entry_type.is_dir() {
+            return Err(Error::InvalidUpdaterFormat);
+        }
+        if entry_type.is_symlink() {
+            let target = entry.link_name()?.ok_or(Error::InvalidUpdaterFormat)?;
+            if !link_stays_in_bundle(depth - 1, &target) {
+                return Err(Error::InvalidUpdaterFormat);
+            }
+            symlinks.push(path.into_owned());
+        } else if !entry_type.is_file() && !entry_type.is_dir() {
+            return Err(Error::InvalidUpdaterFormat);
+        }
+    }
+    let bundle = staging.join(bundle_name.ok_or(Error::InvalidUpdaterFormat)?);
+    let mut archive = open_archive();
+    archive.set_mask(0o7022);
+    archive.set_preserve_ownerships(false);
+    archive.set_unpack_xattrs(false);
+    archive.unpack(staging)?;
+    let resolved_bundle = std::fs::canonicalize(&bundle)?;
+    for link in symlinks {
+        if !std::fs::canonicalize(staging.join(link))?.starts_with(&resolved_bundle) {
+            return Err(Error::InvalidUpdaterFormat);
+        }
+    }
+    if !std::fs::symlink_metadata(bundle.join("Contents"))?.is_dir() {
+        return Err(Error::InvalidUpdaterFormat);
+    }
+    std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o755))?;
+    Ok(bundle)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn link_stays_in_bundle(mut parent_depth: usize, target: &Path) -> bool {
+    use std::path::Component;
+
+    if target.as_os_str().is_empty() {
+        return false;
+    }
+    for component in target.components() {
+        match component {
+            Component::Normal(_) => parent_depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir if parent_depth > 0 => parent_depth -= 1,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Exchange `target` and `staged` atomically, so there is no instant at which
@@ -1675,56 +1543,6 @@ fn replace_bundle(target: &Path, staged: &Path, backup: &Path) -> std::io::Resul
         return Err(err);
     }
     Ok(())
-}
-
-/// Apply the privileged swap or rollback with exact-path filesystem operations.
-/// A shell `mv` into an existing directory can succeed without replacing that path.
-#[cfg(any(target_os = "macos", all(unix, test)))]
-const REPLACE_BUNDLE_JXA: &str = r#"function run(argv) {
-  ObjC.import("stdio");
-  var staged = argv[0];
-  var target = argv[1];
-  var backup = argv[2];
-  if ($.renamex_np(staged, target, 2) === 0) return "swapped";
-  if ($.rename(target, backup) !== 0) return "failed";
-  if ($.rename(staged, target) === 0) return "replaced";
-  return $.rename(backup, target) === 0 ? "restored" : "backup";
-}"#;
-
-/// The shell command the privileged install runs: the same swap as [`swap_bundle`], and
-/// where the file system cannot swap, the same moves as [`replace_bundle`], deleting the
-/// previous app only once the new one is in place. The moves only run once the swap is
-/// known not to have happened, since after a swap they would put the previous app back.
-/// Once the new app is in place, report cleanup errors through stdout without failing
-/// the install.
-#[cfg(any(target_os = "macos", all(unix, test)))]
-fn privileged_install_command(target: &Path, staged: &Path, backup: &Path) -> String {
-    let command = sh_quote(Path::new(REPLACE_BUNDLE_JXA));
-    let target = sh_quote(target);
-    let staged = sh_quote(staged);
-    let backup = sh_quote(backup);
-    format!(
-        r#"case "$(/usr/bin/osascript -l JavaScript -e {command} {staged} {target} {backup} 2>/dev/null)" in
-  swapped) previous={staged} ;;
-  replaced) previous={backup} ;;
-  *) exit 1 ;;
-esac
-if ! cleanup=$(/bin/rm -rf "$previous" 2>&1); then
-  printf '%s\n' "${{cleanup:-Could not remove the previous app bundle.}}"
-fi"#
-    )
-}
-
-/// Quotes `path` as a single `sh` word, whatever characters it holds.
-#[cfg(any(target_os = "macos", all(unix, test)))]
-fn sh_quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
-}
-
-/// Quotes `s` as an AppleScript string literal.
-#[cfg(target_os = "macos")]
-fn applescript_string(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', r"\\").replace('"', "\\\""))
 }
 
 /// After a failed install, returns where the previous app is if it never made it back to
@@ -1916,6 +1734,17 @@ where
     let str = String::deserialize(deserializer)?;
 
     Version::from_str(str.trim_start_matches('v')).map_err(serde::de::Error::custom)
+}
+
+/// Verify update bytes and require the signature to bind the announced version.
+/// This is also used by installers that verify again inside a trusted process.
+pub fn verify_versioned_update(
+    data: &[u8],
+    release_signature: &str,
+    pub_key: &str,
+    announced_version: &str,
+) -> Result<()> {
+    verify_signature(data, release_signature, pub_key, announced_version, true)
 }
 
 // Validate signature
@@ -2476,6 +2305,42 @@ mod offline_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bundle_links_require_a_relative_path_inside_the_bundle() {
+        use super::{Path, link_stays_in_bundle};
+        assert!(link_stays_in_bundle(1, Path::new("Versions/Current")));
+        assert!(link_stays_in_bundle(2, Path::new("../Contents")));
+        assert!(!link_stays_in_bundle(0, Path::new("")));
+        assert!(!link_stays_in_bundle(0, Path::new("/")));
+        assert!(!link_stays_in_bundle(0, Path::new("..")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compressed_app_preserves_the_bundle_root_and_framework_links() {
+        use super::unpack_macos_bundle;
+        use std::{fs, os::unix::fs::symlink};
+
+        let original = tempfile::tempdir().unwrap();
+        let bundle = original.path().join("Fixture.app");
+        let framework = bundle.join("Contents/Frameworks/Fixture.framework");
+        fs::create_dir_all(framework.join("Versions/A")).unwrap();
+        fs::write(framework.join("Versions/A/Fixture"), b"fixture").unwrap();
+        symlink("A", framework.join("Versions/Current")).unwrap();
+        symlink("Versions/Current/Fixture", framework.join("Fixture")).unwrap();
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut archive = tar::Builder::new(encoder);
+        archive.follow_symlinks(false);
+        archive.append_dir_all("Fixture.app", bundle).unwrap();
+        let bytes = archive.into_inner().unwrap().finish().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let staged = unpack_macos_bundle(&bytes, staging.path()).unwrap();
+        assert_eq!(staged, staging.path().join("Fixture.app"));
+        assert_eq!(
+            fs::read(staged.join("Contents/Frameworks/Fixture.framework/Fixture")).unwrap(),
+            b"fixture"
+        );
+    }
     use super::{signed_version, verify_signed_version};
     use crate::error::Error;
 
@@ -2607,180 +2472,6 @@ mod tests {
         let err = super::replace_bundle(&target, &missing, &backup).unwrap_err();
 
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(
-            std::fs::read_to_string(target.join("version")).unwrap(),
-            "old"
-        );
-        assert!(!backup.exists());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn privileged_cleanup_failure_does_not_fail_a_completed_install() {
-        let target = std::path::Path::new("/tmp/Updated App.app");
-        let staged = std::path::Path::new("/tmp/staged bundle");
-        let backup = std::path::Path::new("/tmp/previous bundle");
-        let command = super::privileged_install_command(target, staged, backup)
-            .replace("/usr/bin/osascript", "qa_osascript")
-            .replace("/bin/rm", "qa_rm");
-        for (outcome, cleanup) in [
-            ("swapped", Some(staged)),
-            ("replaced", Some(backup)),
-            ("restored", None),
-            ("backup", None),
-            ("failed", None),
-        ] {
-            let shell = format!(
-                "qa_osascript() {{ printf '%s\\n' '{outcome}'; }}\n\
-                 qa_rm() {{ printf 'cannot remove %s\\n' \"$2\" >&2; return 1; }}\n\
-                 {command}"
-            );
-            let output = std::process::Command::new("/bin/sh")
-                .args(["-c", &shell])
-                .output()
-                .unwrap();
-            if let Some(path) = cleanup {
-                assert!(output.status.success(), "{outcome}: {output:?}");
-                assert_eq!(
-                    String::from_utf8_lossy(&output.stdout).trim(),
-                    format!("cannot remove {}", path.display())
-                );
-            } else {
-                assert!(!output.status.success(), "{outcome}: {output:?}");
-                assert!(output.stdout.is_empty());
-            }
-            assert!(output.stderr.is_empty());
-        }
-    }
-
-    /// A directory whose name `sh` and AppleScript would both misread unquoted.
-    #[cfg(target_os = "macos")]
-    fn hostile_dir() -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .prefix("it's \"a\" \\ $(touch pwned) `dir`\n")
-            .tempdir()
-            .unwrap()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn assert_privileged_install_command_moved(dir: &std::path::Path) {
-        let target = dir.join("Bob's \"App\".app");
-        assert_eq!(
-            std::fs::read_to_string(target.join("version")).unwrap(),
-            "new"
-        );
-        assert!(!dir.join("staged").exists());
-        assert!(!dir.join("backup").exists());
-        assert!(!dir.join("pwned").exists());
-    }
-
-    #[cfg(target_os = "macos")]
-    fn stage_privileged_install(dir: &std::path::Path) -> String {
-        let target = dir.join("Bob's \"App\".app");
-        let staged = dir.join("staged");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join("version"), "old").unwrap();
-        std::fs::create_dir(&staged).unwrap();
-        std::fs::write(staged.join("version"), "new").unwrap();
-        super::privileged_install_command(&target, &staged, &dir.join("backup"))
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn privileged_install_command_quotes_every_path() {
-        let dir = hostile_dir();
-        let command = stage_privileged_install(dir.path());
-
-        let status = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&command)
-            .current_dir(dir.path())
-            .status()
-            .unwrap();
-
-        assert!(status.success());
-        assert_privileged_install_command_moved(dir.path());
-    }
-
-    /// The command the install runs, wrapped the way it is handed to AppleScript, only without
-    /// `with administrator privileges` so it runs without a prompt.
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn privileged_install_script_quotes_every_path() {
-        let dir = hostile_dir();
-        let command = stage_privileged_install(dir.path());
-
-        let output = std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(format!(
-                "return do shell script {}",
-                super::applescript_string(&command)
-            ))
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_privileged_install_command_moved(dir.path());
-    }
-
-    /// The privileged install swaps the bundles where the file system can, so on APFS it
-    /// never touches the backup: one in a directory that does not exist must not matter.
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn privileged_install_command_swaps_the_bundles() {
-        let dir = tempfile::tempdir().unwrap();
-        if !is_apfs(dir.path()) {
-            return;
-        }
-        let target = dir.path().join("App.app");
-        let staged = dir.path().join("staged");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join("version"), "old").unwrap();
-        std::fs::create_dir(&staged).unwrap();
-        std::fs::write(staged.join("version"), "new").unwrap();
-        let backup = dir.path().join("missing").join("backup");
-
-        let status = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(super::privileged_install_command(&target, &staged, &backup))
-            .status()
-            .unwrap();
-
-        assert!(status.success());
-        assert_eq!(
-            std::fs::read_to_string(target.join("version")).unwrap(),
-            "new"
-        );
-        assert!(!staged.exists());
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn privileged_jxa_restores_the_exact_bundle_path_when_staging_is_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("WhisperTube's App.app");
-        let staged = dir.path().join("missing staged bundle");
-        let backup = dir.path().join("previous bundle");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join("version"), "old").unwrap();
-
-        let output = std::process::Command::new("/usr/bin/osascript")
-            .args(["-l", "JavaScript", "-e", super::REPLACE_BUNDLE_JXA])
-            .args([&staged, &target, &backup])
-            .output()
-            .unwrap();
-
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "restored");
         assert_eq!(
             std::fs::read_to_string(target.join("version")).unwrap(),
             "old"

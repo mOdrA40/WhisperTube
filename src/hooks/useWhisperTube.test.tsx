@@ -29,6 +29,8 @@ const services = vi.hoisted(() => ({
   checkForAppUpdate: vi.fn(),
   disposeAppUpdate: vi.fn().mockResolvedValue(undefined),
   installAppUpdate: vi.fn(),
+  installAccelerator: vi.fn(),
+  installCudaEngine: vi.fn(),
   subscribeToProgress: vi.fn(),
   subscribeToModelDownload: vi.fn(),
   subscribeToCudaDownload: vi.fn(),
@@ -38,8 +40,6 @@ const services = vi.hoisted(() => ({
 vi.mock("../services/tauri", () => ({
   ...services,
   exportTranscriptFile: vi.fn(),
-  installAccelerator: vi.fn(),
-  installCudaEngine: vi.fn(),
   pickCookiesFile: vi.fn(),
   revealAudioFile: vi.fn(),
 }));
@@ -127,7 +127,7 @@ describe("useWhisperTube", () => {
     await waitFor(() => expect(result.current.checkingResume).toBe(false));
     expect(result.current.canStart).toBe(true);
     await act(async () => result.current.startTranscription());
-    expect(services.startTranscription).toHaveBeenCalledWith(expect.objectContaining({ modelId: "qwen3-asr-1.7b-q8_0", backend: "auto" }), expect.objectContaining({ success: expect.any(Object), failed: expect.any(Object), cancelled: expect.any(Object) }));
+    expect(services.startTranscription).toHaveBeenCalledWith(expect.objectContaining({ modelId: "qwen3-asr-1.7b-q8_0", backend: "auto" }), expect.objectContaining({ success: expect.any(Object), failed: expect.any(Object), cancelled: expect.any(Object) }), expect.any(String));
   });
   it("resets an unsupported Vulkan selection when switching to Qwen", async () => {
     const { result } = renderHook(() => useWhisperTube(), { wrapper });
@@ -209,6 +209,16 @@ describe("useWhisperTube", () => {
     expect(services.disposeAppUpdate).toHaveBeenCalledOnce();
   });
 
+  it("keeps an installed runtime usable when storage usage is unavailable", async () => {
+    services.getSystemStatus.mockResolvedValue({ ...system, jobStorageBytes: null });
+    const { result } = renderHook(() => useWhisperTube(), { wrapper });
+    await waitFor(() => expect(result.current.system?.jobStorageBytes).toBeNull());
+    expect(result.current.runtimeReady).toBe(true);
+    act(() => result.current.setUrl(metadata.webpageUrl));
+    await act(async () => result.current.inspectVideo());
+    expect(result.current.canStart).toBe(true);
+  });
+
   it("transcribes local audio without a downloader or URL", async () => {
     services.getSystemStatus.mockResolvedValue({ ...system, ytDlp: false });
     const local = { ...metadata, title: "Recording.mp3", source: "Local audio", webpageUrl: "file:///recording.mp3?size=100&modified=123" };
@@ -221,7 +231,7 @@ describe("useWhisperTube", () => {
     expect(result.current.metadata).toEqual(local);
     expect(services.inspectMedia).not.toHaveBeenCalled();
     await act(async () => result.current.startTranscription());
-    expect(services.startTranscription).toHaveBeenCalledWith(expect.objectContaining({ url: local.webpageUrl, title: local.title, duration: 60 }), expect.anything());
+    expect(services.startTranscription).toHaveBeenCalledWith(expect.objectContaining({ url: local.webpageUrl, title: local.title, duration: 60 }), expect.anything(), expect.any(String));
   });
 
   it("keeps the previous source when the audio picker is dismissed and reports invalid audio", async () => {
@@ -326,7 +336,8 @@ describe("useWhisperTube", () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
     try {
       const emit = services.subscribeToProgress.mock.calls[0][0];
-      act(() => emit({ ...result.current.progress, stage: "transcribing", backend: "vulkan", percent: 64 }));
+      const operationId = services.startTranscription.mock.calls[0][2];
+      act(() => emit({ ...result.current.progress, operationId, stage: "transcribing", backend: "vulkan", percent: 64 }));
       expect(result.current.transcriptionElapsedMs).toBe(0);
       act(() => emit({ ...result.current.progress, backend: null, percent: 60 }));
       expect(result.current.progress).toMatchObject({ backend: "vulkan", percent: 64 });
@@ -337,6 +348,7 @@ describe("useWhisperTube", () => {
       act(() => vi.advanceTimersByTime(1));
       expect(result.current.transcriptionElapsedMs).toBe(1000);
       await act(async () => { finish(transcript); await pending; });
+      act(() => emit({ ...result.current.progress, operationId, stage: "transcribing", percent: 87 }));
       expect(vi.getTimerCount()).toBe(0);
       expect(services.getSystemStatus).toHaveBeenCalledOnce();
       expect(services.getJobStorageUsage).toHaveBeenCalledOnce();
@@ -347,6 +359,56 @@ describe("useWhisperTube", () => {
       unmount();
       vi.useRealTimers();
     }
+  });
+
+  it("keeps Cancel available when an older transcription sends a terminal event", async () => {
+    const { result } = renderHook(() => useWhisperTube(), { wrapper });
+    await waitFor(() => expect(result.current.system).toEqual(system));
+    act(() => result.current.setUrl(metadata.webpageUrl));
+    await act(async () => result.current.inspectVideo());
+    await act(async () => result.current.startTranscription());
+    const first = services.startTranscription.mock.calls[0][2];
+    let finish!: (value: TranscriptResult) => void;
+    services.startTranscription.mockReturnValueOnce(new Promise<TranscriptResult>((resolve) => { finish = resolve; }));
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.startTranscription(); });
+    const second = services.startTranscription.mock.calls[1][2];
+    expect(second).not.toBe(first);
+    const emit = services.subscribeToProgress.mock.calls[0][0];
+    act(() => emit({ ...result.current.progress, operationId: first, stage: "done" }));
+    expect(result.current.progress.stage).toBe("downloading");
+    await act(async () => result.current.cancelJob());
+    expect(services.cancelJob).toHaveBeenCalledOnce();
+    await act(async () => { finish(transcript); await pending; });
+  });
+
+  it.each(["cuda", "vulkan"] as const)("ignores idle and old progress events for %s installs", async (backend) => {
+    services.getSystemStatus.mockResolvedValue({ ...system, nvidia: true, cudaSupported: true, cudaInstallable: true });
+    const { result } = renderHook(() => useWhisperTube(), { wrapper });
+    await waitFor(() => expect(result.current.system?.cudaInstallable).toBe(true));
+    const command = backend === "cuda" ? services.installCudaEngine : services.installAccelerator;
+    const emit = (backend === "cuda" ? services.subscribeToCudaDownload : services.subscribeToAcceleratorDownload).mock.calls[0][0];
+    const install = () => backend === "cuda" ? result.current.installCuda() : result.current.installAccelerator(backend);
+    const percent = () => backend === "cuda" ? result.current.cudaDownloadPercent : result.current.acceleratorDownloadPercent;
+    const progress = { backend, percent: 75, downloadedBytes: 75, totalBytes: 100, bytesPerSecond: 10 };
+    command.mockResolvedValueOnce(undefined);
+    await act(async () => install());
+    const idIndex = backend === "cuda" ? 0 : 1;
+    const first = command.mock.calls[0][idIndex];
+    act(() => emit({ ...progress, operationId: first }));
+    expect(percent()).toBe(0);
+
+    let finish!: () => void;
+    command.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    let pending!: Promise<void>;
+    act(() => { pending = install(); });
+    const second = command.mock.calls[1][idIndex];
+    expect(second).not.toBe(first);
+    act(() => emit({ ...progress, operationId: first }));
+    expect(percent()).toBe(0);
+    act(() => emit({ ...progress, operationId: second }));
+    expect(percent()).toBe(75);
+    await act(async () => { finish(); await pending; });
   });
 
   it("ignores late model progress both when idle and during a newer download of the same model", async () => {
@@ -427,7 +489,10 @@ describe("useWhisperTube", () => {
   it.each(["success", "failure", "cancel"])("invalidates the lazy cache snapshot after transcription %s", async (outcome) => {
     const entry = { id: "unfinished", title: "Video", sourceUrl: metadata.webpageUrl, bytes: 1024, modifiedAt: "2026-10-23T00:00:00Z" };
     services.listJobCache.mockResolvedValue([entry]);
-    if (outcome !== "success") services.startTranscription.mockRejectedValueOnce(new Error(outcome === "cancel" ? "Job dibatalkan." : "inference failed"));
+    const failure = "Pembersihan proses belum terverifikasi: wait failed. Penyebab awal: Proses dibatalkan.";
+    if (outcome !== "success") services.startTranscription.mockRejectedValueOnce(outcome === "cancel"
+      ? { code: "operation_cancelled", detail: "Job dibatalkan." }
+      : { code: "backend_error", detail: failure });
     const { result } = renderHook(() => useWhisperTube(), { wrapper });
     await waitFor(() => expect(result.current.system).toEqual(system));
     await act(async () => result.current.loadJobCache());
@@ -438,6 +503,7 @@ describe("useWhisperTube", () => {
     expect(result.current.jobCache).toBeNull();
     expect(services.listJobCache).toHaveBeenCalledOnce();
     expect(result.current.busy).toBe(false);
+    expect(result.current.error).toBe(outcome === "failure" ? failure : null);
   });
 
   it.each(["RAM tidak cukup", "Job dibatalkan.", "Proses melewati batas waktu"])("offers persisted resume after transcription fails: %s", async (message) => {
@@ -447,7 +513,9 @@ describe("useWhisperTube", () => {
     await act(async () => result.current.inspectVideo());
     expect(result.current.resumeStage).toBeNull();
     services.getTranscriptionResumeStage.mockResolvedValue("audio");
-    services.startTranscription.mockRejectedValueOnce(new Error(message));
+    services.startTranscription.mockRejectedValueOnce(message === "Job dibatalkan."
+      ? { code: "operation_cancelled", detail: message }
+      : new Error(message));
     await act(async () => result.current.startTranscription());
     await waitFor(() => expect(result.current.resumeStage).toBe("audio"));
     expect(result.current.canStart).toBe(true);
@@ -456,7 +524,7 @@ describe("useWhisperTube", () => {
   });
 
   it("waits for a manually cancelled job to settle before offering resume", async () => {
-    let rejectJob!: (error: Error) => void;
+    let rejectJob!: (error: unknown) => void;
     services.startTranscription.mockReturnValueOnce(new Promise((_, reject) => { rejectJob = reject; }));
     const { result } = renderHook(() => useWhisperTube(), { wrapper });
     await waitFor(() => expect(result.current.system).toEqual(system));
@@ -469,7 +537,7 @@ describe("useWhisperTube", () => {
     expect(services.cancelJob).toHaveBeenCalledOnce();
     expect(result.current.busy).toBe(true);
     expect(result.current.resumeStage).toBeNull();
-    await act(async () => { rejectJob(new Error("Job dibatalkan.")); await job; });
+    await act(async () => { rejectJob({ code: "operation_cancelled", detail: "Job dibatalkan." }); await job; });
     await waitFor(() => expect(result.current.resumeStage).toBe("audio"));
   });
 
@@ -483,7 +551,8 @@ describe("useWhisperTube", () => {
     await waitFor(() => expect(result.current.checkingResume).toBe(false));
     let pending!: Promise<void>;
     act(() => { pending = result.current.startTranscription(); });
-    act(() => services.subscribeToProgress.mock.calls[0][0]({ ...result.current.progress, stage }));
+    const operationId = services.startTranscription.mock.calls[0][2];
+    act(() => services.subscribeToProgress.mock.calls[0][0]({ ...result.current.progress, operationId, stage }));
     await act(async () => result.current.cancelJob());
     expect(services.cancelJob).not.toHaveBeenCalled();
     expect(result.current.busy).toBe(true);
@@ -783,7 +852,7 @@ describe("useWhisperTube", () => {
   });
 
   it("does not report a user-cancelled metadata inspection as an error", async () => {
-    services.inspectMedia.mockRejectedValueOnce(new Error("Pemeriksaan metadata dibatalkan"));
+    services.inspectMedia.mockRejectedValueOnce({ code: "operation_cancelled", detail: "Pemeriksaan metadata dibatalkan." });
     const { result } = renderHook(() => useWhisperTube(), { wrapper });
     await waitFor(() => expect(result.current.system).toEqual(system));
 
@@ -1004,7 +1073,7 @@ describe("useWhisperTube", () => {
     await act(async () => result.current.startTranscription());
     expect(result.current.error).toBeNull();
     expect(result.current.result).toEqual(availableReplay);
-    expect(services.startTranscription).toHaveBeenCalledWith(expect.objectContaining({ duration: 3788 }), expect.anything());
+    expect(services.startTranscription).toHaveBeenCalledWith(expect.objectContaining({ duration: 3788 }), expect.anything(), expect.any(String));
     expect(result.current.busy).toBe(false);
   });
 

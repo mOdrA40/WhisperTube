@@ -1,5 +1,7 @@
 mod accelerators;
 mod app_update;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use app_update::run_privileged_installer;
 mod archive;
 mod background_tray;
 mod checkpoint;
@@ -77,6 +79,11 @@ fn initialize_storage(handle: &tauri::AppHandle) {
 }
 
 pub fn run() {
+    let updater = tauri_plugin_updater::Builder::new();
+    #[cfg(target_os = "linux")]
+    let updater = updater.default_version_comparator(|current, release| {
+        app_update::is_eligible_linux_update(&current, &release.version)
+    });
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             background_tray::restore_or_log(app);
@@ -90,7 +97,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(updater.build())
         .manage(state::AppState::default())
         .manage(StartupMaintenance(tokio::sync::Semaphore::new(0)))
         .setup(|app| {
@@ -122,6 +129,7 @@ pub fn run() {
             commands::delete_model,
             commands::reset_user_data,
             app_update::install_app_update,
+            app_update::cancel_app_update_download,
             commands::inspect_media,
             commands::inspect_local_audio,
             commands::start_transcription,

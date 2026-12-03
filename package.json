@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "node scripts/validate-runtime.mjs && tauri build",
+    "tauri:build": "tauri build",
     "clean:dev-runtime": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/clean-dev-runtime.ps1",
     "clean:dev-runtime:unix": "bash scripts/clean-dev-runtime.sh",
     "pretest:frontend": "node scripts/test-prerequisites.mjs",

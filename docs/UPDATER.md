@@ -62,10 +62,32 @@ linux-x86_64-appimage and linux-x86_64-deb targets with their respective signed
 payloads. The generic linux-x86_64 target remains an AppImage fallback. The
 pinned Tauri updater 2.14.1 looks for the installed bundle's specific target
 before the generic target: a Debian installation uses the .deb updater path,
-while an AppImage installation uses the AppImage path. Debian installation
-uses dpkg and may require a system privilege prompt. This describes the
-implemented workflow and plugin contract; native installation QA is still
-required for a release.
+while an AppImage installation uses the AppImage path. On Debian, the installed
+system binary receives the package through a pipe after authorization, checks
+its signature and version again, then gives dpkg a staging file owned by root.
+It confirms the requested version in the package database before restarting.
+A prerelease can update to the stable release with the same major, minor,
+and patch numbers while it is installed or its configuration is incomplete,
+even when Debian sorts the prerelease as a higher package revision.
+For an update left in the `unpacked` or `half-configured` state, the updater
+can retry that signed version while the release feed still offers it.
+The privileged helper rechecks the exact version and package status while
+holding the dpkg frontend lock. If APT or another package manager holds the
+lock, wait for it to finish and retry the update in WhisperTube. If the
+installed version changed, restart WhisperTube before trying again.
+Closing the polkit dialog cancels the attempt. If the desktop has no polkit
+agent, the official .deb can be installed through the system package manager.
+
+On macOS, installations update in place when permissions allow it. For
+`/Applications/WhisperTube.app` owned by root, the application obtains
+administrator authorization before installing. For a bundle owned by a member
+of the macOS `admin` group, it asks for authorization if an in-place update is
+denied. The application copies the verified archive into private root staging.
+The launcher checks the copy against the authorized archive digest before
+running its installer helper. The helper verifies the signature and version
+again before replacing the bundle as root. This layout
+supports `/Applications` writable by the macOS `admin` group. Use the official
+DMG for other layouts that require administrator access.
 
 ## Updater endpoint
 

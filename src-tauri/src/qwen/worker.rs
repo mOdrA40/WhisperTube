@@ -146,9 +146,10 @@ fn read_pcm(path: &Path) -> Result<Vec<f32>, String> {
     {
         return Err("Qwen membutuhkan potongan WAV PCM 16 kHz mono 16-bit yang valid.".into());
     }
-    Ok(bytes[44..]
-        .chunks_exact(2)
-        .map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.0)
+    let (samples, _) = bytes[44..].as_chunks::<2>();
+    Ok(samples
+        .iter()
+        .map(|&sample| i16::from_le_bytes(sample) as f32 / 32768.0)
         .collect())
 }
 

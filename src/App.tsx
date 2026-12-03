@@ -51,6 +51,7 @@ export default function App() {
           error={app.appUpdateError}
           busy={app.operationActive}
           onInstall={app.installAppUpdate}
+          onCancelDownload={app.cancelAppUpdateDownload}
           onDismiss={() => setDismissedUpdateVersion(app.appUpdate?.version ?? null)}
         />
       )}
@@ -173,6 +174,7 @@ export default function App() {
           onCancelAccelerator={app.cancelJob}
           onCheckForUpdate={handleManualUpdateCheck}
           onInstallAppUpdate={app.installAppUpdate}
+          onCancelAppUpdateDownload={app.cancelAppUpdateDownload}
         />
       )}
       </Suspense>

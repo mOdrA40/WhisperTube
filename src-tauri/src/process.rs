@@ -254,6 +254,9 @@ pub fn run_piped(
             }
             if stdout_eof && stderr_eof {
                 if let Some(status) = exit_status {
+                    if cancelled.is_some_and(|token| token.load(Ordering::SeqCst)) {
+                        return Err("Proses dibatalkan.".into());
+                    }
                     return Ok(status);
                 }
             }

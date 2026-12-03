@@ -16,12 +16,48 @@ pub fn available_memory_mb() -> u64 {
 #[cfg(windows)]
 pub fn available_disk_bytes(path: &Path) -> Option<u64> {
     let path = existing_disk_path(path).ok()?;
-    let disks = Disks::new_with_refreshed_list();
-    let mounts = disks
-        .iter()
-        .map(|disk| disk.mount_point().to_path_buf())
-        .collect::<Vec<_>>();
-    matching_mount_index(&path, &mounts).map(|index| disks[index].available_space())
+    let directory = if path.metadata().ok()?.is_dir() {
+        path.as_path()
+    } else {
+        path.parent()?
+    };
+    windows_available_disk_bytes(directory).ok()
+}
+
+#[cfg(windows)]
+fn windows_available_disk_bytes(directory: &Path) -> std::io::Result<u64> {
+    use std::{io, os::windows::ffi::OsStrExt, ptr};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            available_to_caller: *mut u64,
+            total_bytes: *mut u64,
+            free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let mut path = directory.as_os_str().encode_wide().collect::<Vec<_>>();
+    // The API requires a trailing backslash for UNC paths.
+    if path.last() != Some(&u16::from(b'\\')) {
+        path.push(u16::from(b'\\'));
+    }
+    path.push(0);
+    let mut available = 0;
+    // SAFETY: the canonical path is NUL-terminated and the output points to a live u64.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available)
 }
 
 #[cfg(unix)]

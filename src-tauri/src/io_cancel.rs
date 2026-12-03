@@ -46,7 +46,14 @@ pub async fn sleep_async(
 pub fn is_cancellation_error(error: &str) -> bool {
     matches!(
         error.trim(),
-        "Job dibatalkan." | "Transkripsi dibatalkan." | "Proses dibatalkan."
+        "Job dibatalkan."
+            | "Transkripsi dibatalkan."
+            | "Proses dibatalkan."
+            | "Pemeriksaan metadata dibatalkan."
+            | "Download model dibatalkan."
+            | "Download CUDA dibatalkan."
+            | "Download accelerator dibatalkan."
+            | "Pembaruan dibatalkan."
     )
 }
 

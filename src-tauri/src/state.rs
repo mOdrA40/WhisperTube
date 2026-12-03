@@ -20,6 +20,7 @@ pub enum OperationState {
     HistoryDeleting,
     HistoryExporting,
     HistoryRevealing,
+    AppUpdateDownloading,
     AppUpdating,
     ResettingData,
 }
@@ -97,7 +98,35 @@ impl OperationGuard {
     }
 
     pub fn reserve_app_update(state: &AppState) -> Result<Self, String> {
-        Self::reserve(state, OperationState::AppUpdating, None)
+        Self::reserve(
+            state,
+            OperationState::AppUpdateDownloading,
+            Some(&state.app_update_cancelled),
+        )
+    }
+
+    pub fn cancel_app_update_download(state: &AppState) -> Result<(), String> {
+        let active = state
+            .operation
+            .lock()
+            .map_err(|_| "State operasi terkunci")?;
+        if *active == OperationState::AppUpdateDownloading {
+            state.app_update_cancelled.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    pub fn begin_app_update_install(&mut self, cancelled: &AtomicBool) -> Result<(), String> {
+        let mut active = self.state.lock().map_err(|_| "State operasi terkunci")?;
+        if *active != OperationState::AppUpdateDownloading || self.operation != *active {
+            return Err("State pembaruan aplikasi tidak valid.".into());
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("Pembaruan dibatalkan.".into());
+        }
+        self.operation = OperationState::AppUpdating;
+        *active = OperationState::AppUpdating;
+        Ok(())
     }
 
     pub fn reserve_data_reset(state: &AppState) -> Result<Self, String> {
@@ -138,6 +167,7 @@ impl OperationGuard {
             | OperationState::HistoryDeleting
             | OperationState::HistoryExporting
             | OperationState::HistoryRevealing
+            | OperationState::AppUpdateDownloading
             | OperationState::AppUpdating
             | OperationState::ResettingData => false,
         };
@@ -198,7 +228,7 @@ fn operation_conflict_message(operation: &OperationState) -> String {
         OperationState::HistoryRevealing => {
             "Lokasi audio sedang dibuka. Tunggu sampai selesai terlebih dahulu.".into()
         }
-        OperationState::AppUpdating => {
+        OperationState::AppUpdateDownloading | OperationState::AppUpdating => {
             "Pembaruan aplikasi sedang berjalan. Tunggu sampai selesai terlebih dahulu.".into()
         }
         OperationState::ResettingData => {
@@ -262,6 +292,7 @@ pub struct AppState {
     pub model_cancelled: Arc<AtomicBool>,
     pub runtime_cancelled: Arc<AtomicBool>,
     pub inspect_cancelled: Arc<AtomicBool>,
+    pub app_update_cancelled: Arc<AtomicBool>,
     pub capability_probe: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -270,6 +301,32 @@ mod tests {
     use super::{AppState, JobGuard, OperationGuard, OperationState};
     use std::sync::{mpsc, Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn cancelling_update_download_and_starting_install_are_exclusive() {
+        let state = AppState::default();
+        let mut download = OperationGuard::reserve_app_update(&state).unwrap();
+        OperationGuard::cancel_app_update_download(&state).unwrap();
+        assert_eq!(
+            download.begin_app_update_install(&state.app_update_cancelled),
+            Err("Pembaruan dibatalkan.".into())
+        );
+        drop(download);
+
+        let mut next = OperationGuard::reserve_app_update(&state).unwrap();
+        next.begin_app_update_install(&state.app_update_cancelled)
+            .unwrap();
+        OperationGuard::cancel_app_update_download(&state).unwrap();
+        assert!(!state
+            .app_update_cancelled
+            .load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            *state.operation.lock().unwrap(),
+            OperationState::AppUpdating
+        );
+        drop(next);
+        assert_eq!(*state.operation.lock().unwrap(), OperationState::Idle);
+    }
 
     #[test]
     fn reserves_only_one_transcription_job() {

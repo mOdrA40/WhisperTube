@@ -172,18 +172,24 @@ pub fn ensure_install_memory(backend: &str) -> Result<(), String> {
     Ok(())
 }
 
+struct InstallProgress<'a> {
+    app: &'a AppHandle,
+    operation_id: Option<&'a str>,
+    backend: &'a str,
+}
+
 fn emit_progress(
-    app: &AppHandle,
-    backend: &str,
+    progress: &InstallProgress<'_>,
     percent: f64,
     downloaded_bytes: u64,
     total_bytes: u64,
     bytes_per_second: Option<u64>,
 ) {
-    let _ = app.emit(
+    let _ = progress.app.emit(
         "accelerator-download",
         AcceleratorDownloadPayload {
-            backend: backend.into(),
+            backend: progress.backend.into(),
+            operation_id: progress.operation_id.map(str::to_owned),
             downloaded_bytes,
             total_bytes,
             percent: percent.clamp(0.0, 100.0),
@@ -277,12 +283,16 @@ async fn release_asset(
         ));
     }
     let checksum_bytes = read_small_body(checksum_response, 4096, cancelled, "checksum").await?;
-    let checksum = String::from_utf8(checksum_bytes)
+    let checksum = parse_sidecar_checksum(&checksum_bytes)?;
+    Ok((download_url, checksum, asset_digest))
+}
+
+fn parse_sidecar_checksum(bytes: &[u8]) -> Result<String, String> {
+    let checksum = std::str::from_utf8(bytes)
         .map_err(|_| "Checksum accelerator bukan UTF-8 valid.".to_string())?
         .split_whitespace()
         .next()
-        .unwrap_or_default()
-        .to_string();
+        .unwrap_or_default();
     if checksum.len() != 64
         || !checksum
             .chars()
@@ -290,7 +300,7 @@ async fn release_asset(
     {
         return Err("Checksum accelerator tidak berformat SHA-256.".into());
     }
-    Ok((download_url, checksum, asset_digest))
+    Ok(checksum.to_ascii_lowercase())
 }
 
 async fn read_small_body(
@@ -329,8 +339,7 @@ struct FinalizePaths<'a> {
 }
 
 async fn download_archive(
-    app: &AppHandle,
-    backend: &str,
+    progress: &InstallProgress<'_>,
     client: &Client,
     url: &str,
     destination: &Path,
@@ -375,7 +384,7 @@ async fn download_archive(
     let mut downloaded = 0u64;
     let download_started_at = Instant::now();
     let mut last_progress = Duration::ZERO;
-    emit_progress(app, backend, 0.0, 0, total, None);
+    emit_progress(progress, 0.0, 0, total, None);
     loop {
         if cancelled.load(Ordering::SeqCst) {
             return Err("Download accelerator dibatalkan.".into());
@@ -408,12 +417,11 @@ async fn download_archive(
             0.0
         };
         if network::download_progress_due(download_started_at.elapsed(), &mut last_progress) {
-            emit_progress(app, backend, percent, downloaded, total, bytes_per_second);
+            emit_progress(progress, percent, downloaded, total, bytes_per_second);
         }
     }
     emit_progress(
-        app,
-        backend,
+        progress,
         if total > 0 {
             downloaded as f64 / total as f64 * 85.0
         } else {
@@ -482,7 +490,7 @@ fn select_probe_model(
                 ))
             }
         };
-        let result = if metadata.is_file() && !metadata.file_type().is_symlink() {
+        let result = if metadata.is_file() && !crate::durable::is_link(&metadata) {
             verify(&path, model_id)
         } else {
             Err("Path model bukan file biasa.".into())
@@ -621,7 +629,7 @@ fn mark_executable(path: &Path) -> Result<(), String> {
 }
 
 fn finalize_blocking(
-    app: &AppHandle,
+    progress: &InstallProgress<'_>,
     spec: &PackSpec,
     cancelled: &AtomicBool,
     paths: FinalizePaths<'_>,
@@ -643,7 +651,7 @@ fn finalize_blocking(
     if cancelled.load(Ordering::SeqCst) {
         return Err("Download accelerator dibatalkan.".into());
     }
-    emit_progress(app, spec.backend, 88.0, 0, 0, None);
+    emit_progress(progress, 88.0, 0, 0, None);
     crate::archive::extract_zip_safely(paths.archive, paths.extract, "accelerator", cancelled)?;
     let cli =
         crate::archive::find_file(paths.extract, executable_name(), "accelerator", cancelled)?
@@ -663,7 +671,7 @@ fn finalize_blocking(
     if !crate::paths::is_regular_file(&staging_cli) {
         return Err("Accelerator gagal dipasang ke staging.".into());
     }
-    emit_progress(app, spec.backend, 94.0, 0, 0, None);
+    emit_progress(progress, 94.0, 0, 0, None);
     let mut command = crate::paths::whisper_cli_command(&staging_cli);
     command.arg("--version");
     let (status, stderr) = crate::process::run_with_timeout_captured_cancelable(
@@ -681,7 +689,7 @@ fn finalize_blocking(
         };
         return Err(format!("Accelerator gagal melakukan self-check.{detail}"));
     }
-    validate_staged_capability(app, spec.backend, &staging_cli, cancelled)?;
+    validate_staged_capability(progress.app, spec.backend, &staging_cli, cancelled)?;
     if cancelled.load(Ordering::SeqCst) {
         return Err("Download accelerator dibatalkan.".into());
     }
@@ -698,7 +706,7 @@ fn finalize_blocking(
         cancelled,
     )?;
     crate::paths::activate_runtime(paths.staging, paths.destination, cancelled)?;
-    emit_progress(app, spec.backend, 100.0, 0, 0, None);
+    emit_progress(progress, 100.0, 0, 0, None);
     Ok(())
 }
 
@@ -706,6 +714,7 @@ pub async fn install(
     app: AppHandle,
     backend: String,
     cancelled: Arc<AtomicBool>,
+    operation_id: Option<String>,
 ) -> Result<(), String> {
     ensure_install_memory(&backend)?;
     let spec = pack_specs()
@@ -736,6 +745,7 @@ pub async fn install(
         .map_err(|e| format!("Gagal membuat temporary accelerator folder: {e}"))?;
     let result = async {
         let client = Client::builder()
+            .https_only(true)
             .user_agent(concat!("WhisperTube/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(30))
             .build()
@@ -743,8 +753,11 @@ pub async fn install(
         let (url, expected_sha256, asset_digest) =
             release_asset(&client, spec.asset_name, &cancelled).await?;
         download_archive(
-            &app,
-            spec.backend,
+            &InstallProgress {
+                app: &app,
+                operation_id: operation_id.as_deref(),
+                backend: spec.backend,
+            },
             &client,
             &url,
             &archive_path,
@@ -760,7 +773,11 @@ pub async fn install(
         let destination_for_finalize = destination.clone();
         tokio::task::spawn_blocking(move || {
             finalize_blocking(
-                &app_for_finalize,
+                &InstallProgress {
+                    app: &app_for_finalize,
+                    operation_id: operation_id.as_deref(),
+                    backend: spec.backend,
+                },
                 &spec,
                 &cancelled_for_finalize,
                 FinalizePaths {
@@ -814,6 +831,24 @@ mod tests {
         fs,
         sync::atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn sidecar_accepts_case_variants_and_rejects_invalid_digests() {
+        let expected = "abcd".repeat(16);
+        for input in [
+            expected.clone(),
+            expected.to_ascii_uppercase(),
+            "AbCd".repeat(16),
+        ] {
+            let body = format!("{input}  pack.zip\n");
+            assert_eq!(
+                super::parse_sidecar_checksum(body.as_bytes()).unwrap(),
+                expected
+            );
+        }
+        assert!(super::parse_sidecar_checksum(b"abc pack.zip").is_err());
+        assert!(super::parse_sidecar_checksum("z".repeat(64).as_bytes()).is_err());
+    }
 
     struct ProbeModels(std::path::PathBuf);
     impl ProbeModels {

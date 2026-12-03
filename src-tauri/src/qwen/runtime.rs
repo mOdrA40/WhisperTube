@@ -61,6 +61,20 @@ pub fn supported_backends() -> Vec<&'static str> {
     backends_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
+fn advertised_backends_for(os: &str, arch: &str) -> Vec<&'static str> {
+    let mut backends = backends_for(os, arch);
+    // CUDA builds in the upstream archive do not imply that WhisperTube ships
+    // the verified CUDA loader dependencies for this platform.
+    if (os, arch) != ("windows", "x86_64") {
+        backends.retain(|backend| *backend != "cuda");
+    }
+    backends
+}
+
+pub fn advertised_backends() -> Vec<&'static str> {
+    advertised_backends_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
 fn library_name() -> &'static str {
     if cfg!(windows) {
         "transcribe.dll"
@@ -191,9 +205,11 @@ pub async fn ensure_runtime(
     }
     let parent = crate::paths::user_runtime_dir(app)?;
     let staging = parent.join(format!(".qwen-staging-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&staging).map_err(|e| format!("Folder runtime Qwen: {e}"))?;
+    tokio::fs::create_dir(&staging)
+        .await
+        .map_err(|e| format!("Folder runtime Qwen: {e}"))?;
     let result = install(app, &staging, &library, tuple, sha, cancelled, operation_id).await;
-    if let Err(error) = fs::remove_dir_all(&staging) {
+    if let Err(error) = tokio::fs::remove_dir_all(&staging).await {
         if error.kind() != std::io::ErrorKind::NotFound {
             eprintln!("Qwen staging cleanup: {error}");
         }
@@ -210,10 +226,16 @@ async fn install(
     cancelled: Arc<AtomicBool>,
     operation_id: Option<&str>,
 ) -> Result<(), String> {
-    crate::resources::require_disk(staging, MAX_ARCHIVE + MAX_UNPACKED, "runtime Qwen")?;
+    let disk_root = staging.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::resources::require_disk(&disk_root, MAX_ARCHIVE + MAX_UNPACKED, "runtime Qwen")
+    })
+    .await
+    .map_err(|e| format!("Gagal memeriksa ruang disk Qwen: {e}"))??;
     let archive = staging.join("archive.tar.gz");
     let url=format!("https://github.com/handy-computer/transcribe.cpp/releases/download/v0.4.1/transcribe-native-0.4.1-{tuple}.tar.gz");
     let client = reqwest::Client::builder()
+        .https_only(true)
         .connect_timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("HTTP Qwen: {e}"))?;
@@ -368,6 +390,22 @@ mod tests {
         ] {
             assert_eq!(super::backends_for(os, arch), expected, "{os}/{arch}");
         }
+    }
+
+    #[test]
+    fn advertised_backends_include_only_shipped_accelerators() {
+        assert_eq!(
+            super::advertised_backends_for("linux", "x86_64"),
+            ["auto", "cpu"]
+        );
+        assert_eq!(
+            super::advertised_backends_for("windows", "x86_64"),
+            ["auto", "cpu", "cuda"]
+        );
+        assert_eq!(
+            super::advertised_backends_for("macos", "aarch64"),
+            ["auto", "cpu", "metal"]
+        );
     }
     #[test]
     fn extraction_creates_a_verifiable_inventory_and_rejects_links() {

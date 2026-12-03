@@ -14,7 +14,7 @@ pub fn download_progress_due(elapsed: Duration, last_emitted: &mut Duration) -> 
     true
 }
 
-async fn cancellation_signal(cancelled: &AtomicBool) {
+pub(crate) async fn cancellation_signal(cancelled: &AtomicBool) {
     while !cancelled.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -30,7 +30,7 @@ pub async fn send_cancelable(
         result = tokio::time::timeout(timeout, request.send()) => result
             .map_err(|_| format!("Timeout saat menunggu response {label}."))?
             .map_err(|error| format!("Gagal mengunduh {label}: {error}")),
-        _ = cancellation_signal(cancelled) => Err(format!("Pengambilan {label} dibatalkan.")),
+        _ = cancellation_signal(cancelled) => Err("Proses dibatalkan.".into()),
     }
 }
 
@@ -44,7 +44,7 @@ pub async fn next_chunk_cancelable(
         result = tokio::time::timeout(timeout, response.chunk()) => result
             .map_err(|_| format!("Timeout saat membaca data {label} selama {} detik.", timeout.as_secs()))?
             .map_err(|error| format!("Download {label} terputus: {error}")),
-        _ = cancellation_signal(cancelled) => Err(format!("Pengambilan {label} dibatalkan.")),
+        _ = cancellation_signal(cancelled) => Err("Proses dibatalkan.".into()),
     }
 }
 

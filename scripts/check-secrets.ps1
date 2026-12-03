@@ -3,8 +3,10 @@ param()
 
 $ErrorActionPreference = 'Stop'
 
-$patterns = @(
-    '(?i)(api[_-]?key|access[_-]?token|client[_-]?secret|password|private[_-]?key)\s*[:=]\s*["''][^"'']{12,}["'']',
+$assignmentPattern = '(?i)(api[_-]?key|access[_-]?token|client[_-]?secret|password|private[_-]?key)\s*[:=]\s*' +
+    '(?:(?<quote>")(?<value>[^"]{12,})"|(?<quote>'')(?<value>[^'']{12,})'')'
+$shellReference = '^\$(?:[a-zA-Z_][a-zA-Z0-9_]*|\{[a-zA-Z_][a-zA-Z0-9_]*\})$'
+$credentialPatterns = @(
     '(?i)-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----',
     '(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,})\b'
 )
@@ -22,11 +24,13 @@ foreach ($file in $trackedFiles) {
     if ($null -eq $content) {
         $content = ''
     }
-    foreach ($pattern in $patterns) {
-        if ([regex]::IsMatch($content, $pattern)) {
-            $matches += $file
-            break
-        }
+    $literalAssignments = [regex]::Matches($content, $assignmentPattern) | Where-Object {
+        -not ($file.EndsWith('.sh', [StringComparison]::OrdinalIgnoreCase) -and
+            $_.Groups['quote'].Value -eq '"' -and
+            [regex]::IsMatch($_.Groups['value'].Value, $shellReference))
+    }
+    if ($literalAssignments -or ($credentialPatterns | Where-Object { [regex]::IsMatch($content, $_) })) {
+        $matches += $file
     }
 }
 

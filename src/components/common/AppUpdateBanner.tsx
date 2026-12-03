@@ -11,6 +11,7 @@ type AppUpdateBannerProps = {
   error: string | null;
   busy: boolean;
   onInstall: () => void;
+  onCancelDownload?: () => void;
   onDismiss: () => void;
 };
 
@@ -21,6 +22,7 @@ export function AppUpdateBanner({
   error,
   busy,
   onInstall,
+  onCancelDownload,
   onDismiss,
 }: AppUpdateBannerProps) {
   const { t } = useI18n();
@@ -65,6 +67,11 @@ export function AppUpdateBanner({
           {installing ? <CircleNotchIcon aria-hidden="true" className="spin" size={15} /> : <DownloadSimpleIcon aria-hidden="true" size={15} />}
           {installing ? `${percent}%` : t("update.install")}
         </button>
+        {installing && progress.downloading && onCancelDownload && (
+          <button type="button" className="secondary-button compact" onClick={onCancelDownload}>
+            {t("update.cancelDownload")}
+          </button>
+        )}
         {!installing && (
           <button
             type="button"

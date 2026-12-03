@@ -1,10 +1,9 @@
 use std::{
     fs::File,
+    path::Path,
     time::{Duration, Instant},
 };
 
-use base64::{engine::general_purpose::STANDARD, Engine};
-use minisign_verify::{PublicKey, Signature};
 use reqwest_updater::{header, Client, Proxy, Response};
 use serde::Serialize;
 use tauri::{ipc::Channel, Manager, ResourceId, State, Webview};
@@ -16,8 +15,72 @@ use crate::{
     types::ErrorPayload,
 };
 
+#[cfg(any(target_os = "linux", test))]
+mod debian;
+#[cfg(target_os = "linux")]
+pub use debian::run_privileged_installer;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::run_privileged_installer;
+
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const DOWNLOAD_INACTIVITY: Duration = Duration::from_secs(30);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn privileged_public_key() -> Result<String, String> {
+    let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+        .map_err(|_| "Konfigurasi bawaan updater tidak valid.")?;
+    config["plugins"]["updater"]["pubkey"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "Kunci publik bawaan updater tidak tersedia.".into())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn stage_verified_package(
+    input: impl std::io::Read,
+    staged: &mut File,
+    advertised_version: &str,
+    signature: &str,
+    public_key: &str,
+) -> Result<semver::Version, String> {
+    use std::io::{self, Write};
+
+    let version = semver::Version::parse(advertised_version)
+        .map_err(|_| "Versi paket pembaruan tidak valid.")?;
+    let size = io::copy(&mut input.take(MAX_UPDATE_BYTES + 1), staged)
+        .map_err(|error| format!("Gagal menerima paket pembaruan: {error}"))?;
+    if size == 0 || size > MAX_UPDATE_BYTES {
+        return Err("Ukuran paket pembaruan tidak valid.".into());
+    }
+    staged
+        .flush()
+        .map_err(|error| format!("Gagal menyelesaikan staging pembaruan: {error}"))?;
+    // SAFETY: the caller owns a fresh staging file exclusively and all writes are complete.
+    let bytes = unsafe { memmap2::MmapOptions::new().map(&*staged) }
+        .map_err(|error| format!("Gagal membaca staging pembaruan: {error}"))?;
+    tauri_plugin_updater::verify_versioned_update(
+        &bytes,
+        signature,
+        public_key,
+        advertised_version,
+    )
+    .map_err(|_| "Tanda tangan atau versi paket pembaruan tidak valid.".to_string())?;
+    Ok(version)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_eligible_linux_update(
+    current: &semver::Version,
+    advertised: &semver::Version,
+) -> bool {
+    advertised > current
+        || (advertised == current
+            && tauri::utils::platform::bundle_type() == Some(tauri::utils::config::BundleType::Deb)
+            && debian::can_retry_unconfigured(current))
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +88,7 @@ pub struct UpdateProgress {
     downloaded_bytes: u64,
     total_bytes: Option<u64>,
     percent: f64,
+    downloading: bool,
 }
 
 fn checked_size(bytes: u64, next: u64, limit: u64) -> Result<u64, String> {
@@ -34,28 +98,13 @@ fn checked_size(bytes: u64, next: u64, limit: u64) -> Result<u64, String> {
         .ok_or_else(|| "Ukuran paket pembaruan melebihi batas aman.".into())
 }
 
-fn decode_minisign(value: &str) -> Result<String, String> {
-    let bytes = STANDARD
-        .decode(value)
-        .map_err(|_| "Encoding tanda tangan pembaruan tidak valid.")?;
-    String::from_utf8(bytes).map_err(|_| "Tanda tangan pembaruan bukan UTF-8.".into())
-}
-
-fn verify_signature(bytes: &[u8], public_key: &str, signature: &str) -> Result<(), String> {
-    let key = PublicKey::decode(&decode_minisign(public_key)?)
-        .map_err(|e| format!("Kunci publik pembaruan tidak valid: {e}"))?;
-    let signature = Signature::decode(&decode_minisign(signature)?)
-        .map_err(|e| format!("Tanda tangan pembaruan tidak valid: {e}"))?;
-    key.verify(bytes, &signature, true)
-        .map_err(|e| format!("Verifikasi tanda tangan pembaruan gagal: {e}"))
-}
-
 async fn download(update: &Update, on_progress: &Channel<UpdateProgress>) -> Result<File, String> {
     // Tauri initializes the shared rustls provider before returning an Update.
     let mut client = Client::builder()
         .user_agent(concat!("WhisperTube/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .connect_timeout(Duration::from_secs(30))
+        .read_timeout(DOWNLOAD_INACTIVITY)
         .timeout(DOWNLOAD_TIMEOUT);
     if update.no_proxy {
         client = client.no_proxy();
@@ -81,33 +130,49 @@ async fn download(update: &Update, on_progress: &Channel<UpdateProgress>) -> Res
             response.status()
         ));
     }
-    stream_package(response, MAX_UPDATE_BYTES, |size, total, finished| {
-        let percent = if finished {
-            100.0
-        } else {
-            total.filter(|&length| length != 0).map_or(0.0, |length| {
-                (size as f64 / length as f64 * 100.0).min(100.0)
-            })
-        };
-        let _ = on_progress.send(UpdateProgress {
-            downloaded_bytes: size,
-            total_bytes: total,
-            percent,
-        });
-    })
+    stream_package(
+        response,
+        MAX_UPDATE_BYTES,
+        &std::env::temp_dir(),
+        |size, total, finished| {
+            let percent = if finished {
+                100.0
+            } else {
+                total.filter(|&length| length != 0).map_or(0.0, |length| {
+                    (size as f64 / length as f64 * 100.0).min(100.0)
+                })
+            };
+            let _ = on_progress.send(UpdateProgress {
+                downloaded_bytes: size,
+                total_bytes: total,
+                percent,
+                downloading: !finished,
+            });
+        },
+    )
     .await
 }
 
 async fn stream_package(
     mut response: Response,
     max_bytes: u64,
+    staging_root: &Path,
     mut emit: impl FnMut(u64, Option<u64>, bool),
 ) -> Result<File, String> {
     let total = response.content_length();
     if let Some(length) = total {
         checked_size(0, length, max_bytes)?;
     }
-    let file = tempfile::tempfile().map_err(|e| format!("File sementara pembaruan: {e}"))?;
+    let staging_root = staging_root.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || {
+        if let Some(length) = total {
+            crate::resources::require_disk(&staging_root, length, "unduhan pembaruan")?;
+        }
+        tempfile::tempfile_in(staging_root)
+            .map_err(|error| format!("File sementara pembaruan: {error}"))
+    })
+    .await
+    .map_err(|error| format!("Gagal menyiapkan staging pembaruan: {error}"))??;
     let mut file = tokio::fs::File::from_std(file);
     let mut size = 0;
     let started = Instant::now();
@@ -335,27 +400,25 @@ pub async fn install_app_update(
     on_progress: Channel<UpdateProgress>,
 ) -> Result<(), ErrorPayload> {
     crate::wait_for_startup(webview.app_handle()).await;
-    let reservation = OperationGuard::reserve_app_update(&state)?;
+    let mut reservation = OperationGuard::reserve_app_update(&state)?;
     let update = webview
         .resources_table()
         .get::<Update>(rid)
         .map_err(|e| format!("Resource pembaruan tidak tersedia: {e}"))?;
     let version = semver::Version::parse(&update.version)
         .map_err(|e| format!("Versi pembaruan tidak valid: {e}"))?;
-    if version <= webview.package_info().version {
+    let current = &webview.package_info().version;
+    #[cfg(target_os = "linux")]
+    let eligible = is_eligible_linux_update(current, &version);
+    #[cfg(not(target_os = "linux"))]
+    let eligible = &version > current;
+    if !eligible {
         return Err("Pembaruan harus lebih baru dari versi terpasang.".into());
     }
-    let public_key = webview
-        .config()
-        .plugins
-        .0
-        .get("updater")
-        .and_then(|config| config.get("pubkey"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or("Kunci publik pembaruan belum dikonfigurasi.")?
-        .to_owned();
     #[cfg(target_os = "linux")]
-    let appimage = match tauri::utils::platform::bundle_type() {
+    let bundle_type = tauri::utils::platform::bundle_type();
+    #[cfg(target_os = "linux")]
+    let appimage = match bundle_type {
         Some(tauri::utils::config::BundleType::AppImage) => Some(
             webview
                 .app_handle()
@@ -366,14 +429,33 @@ pub async fn install_app_update(
         ),
         _ => None,
     };
-    let file = download(&update, &on_progress).await?;
+    let _ = on_progress.send(UpdateProgress {
+        downloaded_bytes: 0,
+        total_bytes: None,
+        percent: 0.0,
+        downloading: true,
+    });
+    let file = tokio::select! {
+        biased;
+        _ = crate::network::cancellation_signal(&state.app_update_cancelled) => {
+            return Err("Pembaruan dibatalkan.".into());
+        }
+        result = download(&update, &on_progress) => result?,
+    };
+    reservation.begin_app_update_install(&state.app_update_cancelled)?;
     tokio::task::spawn_blocking(move || {
         let _reservation = reservation;
         // SAFETY: the anonymous tempfile is owned exclusively by this task.
         // All writes finished before the read-only mapping was created.
         let bytes = unsafe { memmap2::MmapOptions::new().map(&file) }
             .map_err(|e| format!("Paket pembaruan tidak dapat dibuka: {e}"))?;
-        verify_signature(&bytes, &public_key, &update.signature)?;
+        #[cfg(target_os = "linux")]
+        if bundle_type == Some(tauri::utils::config::BundleType::Deb) {
+            update
+                .verify(&bytes)
+                .map_err(|e| format!("Verifikasi paket Debian gagal: {e}"))?;
+            return debian::request_install(&bytes, &update.version, &update.signature);
+        }
         #[cfg(target_os = "linux")]
         if let Some(path) = appimage {
             update
@@ -382,13 +464,31 @@ pub async fn install_app_update(
             return install_appimage(std::path::Path::new(&path), &bytes, File::sync_all)
                 .map_err(|e| format!("Pemasangan pembaruan AppImage gagal: {e}"));
         }
-        update
-            .install(&bytes)
-            .map_err(|e| format!("Pemasangan pembaruan gagal: {e}"))
+        #[cfg(target_os = "macos")]
+        if macos::system_installation_needs_authorization(false)? {
+            return macos::request_install(&bytes, &update.version, &update.signature);
+        }
+        match update.install(&bytes) {
+            Ok(()) => Ok(()),
+            #[cfg(target_os = "macos")]
+            Err(tauri_plugin_updater::Error::TrustedPackageInstallerRequired) => {
+                if macos::system_installation_needs_authorization(true)? {
+                    macos::request_install(&bytes, &update.version, &update.signature)
+                } else {
+                    Err("Lokasi instalasi macOS memerlukan otorisasi administrator. Pasang pembaruan memakai DMG resmi.".into())
+                }
+            }
+            Err(error) => Err(format!("Pemasangan pembaruan gagal: {error}")),
+        }
     })
     .await
     .map_err(|e| format!("Pekerja pembaruan gagal: {e}"))??;
     Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_app_update_download(state: State<'_, AppState>) -> Result<(), ErrorPayload> {
+    Ok(OperationGuard::cancel_app_update_download(&state)?)
 }
 
 #[cfg(test)]
@@ -503,9 +603,8 @@ mod tests {
         assert!(checked_size(u64::MAX, 1, u64::MAX).is_err());
     }
 
-    #[tokio::test]
-    async fn streamed_package_enforces_the_budget_without_content_length() {
-        use std::io::{BufRead, BufReader, Read, Seek, Write};
+    async fn package_response(http_response: &'static [u8]) -> Response {
+        use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -514,35 +613,47 @@ mod tests {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        for (limit, accepted) in [(6, true), (5, false)] {
-            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = BufReader::new(&stream);
-                loop {
-                    let mut line = String::new();
-                    if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
-                stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n").unwrap();
-            });
-            let response = client
-                .get(format!("http://{address}"))
-                .send()
-                .await
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
+            let mut request = BufReader::new(&stream);
+            loop {
+                let mut line = String::new();
+                if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            stream.write_all(http_response).unwrap();
+        });
+        let response = client
+            .get(format!("http://{address}"))
+            .send()
+            .await
+            .unwrap();
+        server.join().unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn streamed_package_enforces_the_budget_without_content_length() {
+        use std::io::{Read, Seek};
+
+        let staging = tempfile::tempdir().unwrap();
+        for (limit, accepted) in [(6, true), (5, false)] {
+            let response = package_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+            ).await;
             assert_eq!(response.content_length(), None);
             let mut last = None;
-            let result = stream_package(response, limit, |size, length, finished| {
-                last = Some((size, length, finished));
-            })
-            .await;
-            server.join().unwrap();
+            let result =
+                stream_package(response, limit, staging.path(), |size, length, finished| {
+                    last = Some((size, length, finished));
+                })
+                .await;
             if accepted {
                 let mut file = result.unwrap();
                 file.rewind().unwrap();
@@ -557,26 +668,56 @@ mod tests {
         }
     }
 
-    #[test]
-    fn refuses_invalid_signature_encoding() {
-        assert!(verify_signature(b"payload", "wrong key", "wrong signature").is_err());
+    async fn check_known_size_update(staging_root: &Path) {
+        use std::io::{Read, Seek};
+
+        let response = package_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef",
+        )
+        .await;
+        assert_eq!(response.content_length(), Some(6));
+        let mut progress = None;
+        let mut file = stream_package(response, 6, staging_root, |size, length, finished| {
+            progress = Some((size, length, finished));
+        })
+        .await
+        .unwrap();
+        file.rewind().unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"abcdef");
+        assert_eq!(progress, Some((6, Some(6), true)));
+    }
+
+    #[tokio::test]
+    async fn known_size_update_checks_and_writes_staging_directory() {
+        let staging = tempfile::tempdir().unwrap();
+        check_known_size_update(staging.path()).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires a writable UNC directory in WHISPERTUBE_TEST_UPDATER_UNC_TEMP"]
+    async fn known_size_update_can_stage_on_unc() {
+        use std::path::{Component, Prefix};
+        let path = std::env::var_os("WHISPERTUBE_TEST_UPDATER_UNC_TEMP").unwrap();
+        let staging_root = Path::new(&path);
+        let root = staging_root.canonicalize().unwrap();
+        assert!(matches!(
+            root.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimUNC(..) | Prefix::UNC(..))
+        ));
+        check_known_size_update(staging_root).await;
     }
 
     #[test]
-    fn updater_accepts_signed_bytes_and_rejects_tampering() {
-        // Public key and signature from the minisign-verify interoperability test.
-        let key = STANDARD.encode(concat!(
-            "untrusted comment: fixture public key\n",
-            "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
-        ));
-        let signature = STANDARD.encode(concat!(
-            "untrusted comment: signature from minisign secret key\n",
-            "RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/",
-            "z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n",
-            "trusted comment: timestamp:1556193335\tfile:test\n",
-            "y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg=="
-        ));
-        verify_signature(b"test", &key, &signature).unwrap();
-        assert!(verify_signature(b"test!", &key, &signature).is_err());
+    fn refuses_invalid_signature_encoding() {
+        assert!(tauri_plugin_updater::verify_versioned_update(
+            b"payload",
+            "wrong signature",
+            "wrong key",
+            "0.2.7"
+        )
+        .is_err());
     }
 }

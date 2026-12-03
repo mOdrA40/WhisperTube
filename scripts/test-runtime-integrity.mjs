@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { assertRuntimeDigest, runtimePins, verifyPinnedYtDlp } from "./runtime-integrity.mjs";
+import { assertRuntimeDigest, runtimePins, verifyPinnedYtDlp, verifyWhisperRuntime, writeWhisperReceipt } from "./runtime-integrity.mjs";
 
 test("runtime digest accepts exact bytes and rejects old, changed, empty and absent files without execution", () => {
   const temporaryRoot = realpathSync(tmpdir());
@@ -40,10 +40,68 @@ test("all setup versions, hashes and asset names match the shared packaging pins
     assert.ok(setup.includes(`"${pin.sha256}"`));
     assert.ok(setup.includes(`/${pin.asset}"`));
     assert.match(pin.sha256, /^[a-f0-9]{64}$/);
+    if (platform === "windows") {
+      assert.ok(setup.includes(`"${runtimePins.whisper.windowsAssetTag}"`));
+      assert.ok(setup.includes(`"${runtimePins.whisper.windowsArchiveSha256}"`));
+    } else {
+      assert.ok(setup.includes(`"${runtimePins.whisper.unixSourceRevision}"`));
+      assert.match(setup, /record-whisper/);
+    }
   }
   const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
   assert.match(config.build.beforeBuildCommand, /^node scripts\/validate-runtime\.mjs &&/);
   assert.equal(config.build.beforeBundleCommand, "node scripts/validate-runtime.mjs");
+  assert.ok(!config.bundle.resources.some((path) => path.startsWith("runtime/")));
+  for (const platform of ["windows", "linux", "macos"]) {
+    const overlay = JSON.parse(readFileSync(`src-tauri/tauri.${platform}.conf.json`, "utf8"));
+    assert.deepEqual(overlay.bundle.resources, [`runtime/${platform}/**/*`, "../LICENSE", "../THIRD_PARTY_NOTICES.md"]);
+  }
+});
+
+test("Whisper build receipts bind the revision and every runtime file", () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "runtime-whisper-receipt-"));
+  try {
+    const backend = join(root, "cpu");
+    mkdirSync(backend);
+    const executable = join(backend, "whisper-cli");
+    writeFileSync(executable, "engine fixture");
+    assert.throws(() => writeWhisperReceipt(backend, "old revision"));
+    writeWhisperReceipt(backend, runtimePins.whisper.unixSourceRevision);
+    verifyWhisperRuntime(root, "linux");
+    writeFileSync(executable, "modified engine fixture");
+    assert.throws(() => verifyWhisperRuntime(root, "linux"), /Checksum runtime tidak cocok/);
+    writeFileSync(join(backend, "libextra.so"), "unrecorded dependency");
+    assert.throws(() => verifyWhisperRuntime(root, "linux"), /Inventaris runtime Whisper/);
+  } finally {
+    assert.equal(dirname(realpathSync(root)), realpathSync(tmpdir()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("record-whisper writes a verifiable receipt through a checkout symlink", () => {
+  const temporaryRoot = realpathSync(tmpdir());
+  const root = mkdtempSync(join(temporaryRoot, "runtime-whisper-symlink-"));
+  try {
+    const checkout = join(root, "checkout");
+    mkdirSync(join(checkout, "scripts"), { recursive: true });
+    mkdirSync(join(checkout, "src-tauri"));
+    copyFileSync(new URL("./runtime-integrity.mjs", import.meta.url), join(checkout, "scripts/runtime-integrity.mjs"));
+    copyFileSync(new URL("../src-tauri/runtime-pins.json", import.meta.url), join(checkout, "src-tauri/runtime-pins.json"));
+    const alias = join(root, "alias");
+    symlinkSync(checkout, alias, process.platform === "win32" ? "junction" : "dir");
+
+    const backend = join(root, "cpu");
+    mkdirSync(backend);
+    writeFileSync(join(backend, "whisper-cli"), "engine fixture");
+    const run = spawnSync(process.execPath, [join(alias, "scripts/runtime-integrity.mjs"),
+      "record-whisper", backend, runtimePins.whisper.unixSourceRevision], { encoding: "utf8", timeout: 15_000 });
+    assert.ifError(run.error);
+    assert.equal(run.status, 0, run.stderr);
+    verifyWhisperRuntime(root, "linux");
+  } finally {
+    assert.equal(dirname(realpathSync(root)), temporaryRoot);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("standalone Tauri bundling rejects an outdated runtime before packaging", () => {

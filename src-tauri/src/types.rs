@@ -9,6 +9,12 @@ pub struct ErrorPayload {
 
 impl From<String> for ErrorPayload {
     fn from(raw: String) -> Self {
+        if crate::io_cancel::is_cancellation_error(&raw) {
+            return Self {
+                code: "operation_cancelled".into(),
+                detail: non_empty_detail(&raw),
+            };
+        }
         const KNOWN_CODES: &[&str] = &[
             "media_tiktok_transient",
             "media_source_transient",
@@ -29,6 +35,9 @@ impl From<String> for ErrorPayload {
             "job_finalizing",
             "storage_quota_exceeded",
             "model_invalid",
+            "update_debian_dpkg_busy",
+            "update_debian_version_changed",
+            "update_debian_package_incomplete",
         ];
 
         for code in KNOWN_CODES {
@@ -63,6 +72,18 @@ fn non_empty_detail(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod error_tests {
+    #[test]
+    fn cancellation_code_never_masks_failed_cleanup() {
+        assert_eq!(
+            super::ErrorPayload::from("Proses dibatalkan.").code,
+            "operation_cancelled"
+        );
+        let detail = "Pembersihan proses belum terverifikasi: wait failed. Penyebab awal: Proses dibatalkan.";
+        let failure = super::ErrorPayload::from(detail);
+        assert_eq!(failure.code, "backend_error");
+        assert_eq!(failure.detail.as_deref(), Some(detail));
+    }
+
     #[test]
     fn source_diagnostics_survive_the_ipc_boundary() {
         for code in [
@@ -142,7 +163,7 @@ pub struct SystemStatus {
     pub recommended_backend: String,
     pub accelerators: Vec<AcceleratorInfo>,
     pub compute_devices: Vec<ComputeDeviceInfo>,
-    pub job_storage_bytes: u64,
+    pub job_storage_bytes: Option<u64>,
     pub job_storage_limit_bytes: u64,
 }
 
@@ -176,6 +197,8 @@ pub struct VideoMetadata {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
     pub stage: String,
     pub message_code: String,
     pub percent: f64,
@@ -204,6 +227,8 @@ pub struct ModelDownloadPayload {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct CudaDownloadPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub percent: f64,
@@ -213,6 +238,8 @@ pub struct CudaDownloadPayload {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AcceleratorDownloadPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
     pub backend: String,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,

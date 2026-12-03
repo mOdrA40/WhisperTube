@@ -18,6 +18,7 @@ export type AppUpdateProgress = {
   downloadedBytes: number;
   totalBytes: number | null;
   percent: number;
+  downloading?: boolean;
 };
 
 export type AcceleratorInfo = {
@@ -56,7 +57,7 @@ export type SystemStatus = {
   recommendedBackend: BackendChoice;
   accelerators: AcceleratorInfo[];
   computeDevices: ComputeDeviceInfo[];
-  jobStorageBytes: number;
+  jobStorageBytes: number | null;
   jobStorageLimitBytes: number;
 };
 
@@ -103,6 +104,7 @@ export type ProgressStage =
   | "error";
 
 export type ProgressPayload = {
+  operationId?: string;
   stage: ProgressStage;
   messageCode: string;
   percent: number;
@@ -126,6 +128,7 @@ export type ModelDownloadPayload = {
 };
 
 export type CudaDownloadPayload = {
+  operationId?: string;
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
@@ -133,6 +136,7 @@ export type CudaDownloadPayload = {
 };
 
 export type AcceleratorDownloadPayload = {
+  operationId?: string;
   backend: Exclude<BackendChoice, "auto" | "cpu" | "cuda">;
   downloadedBytes: number;
   totalBytes: number;

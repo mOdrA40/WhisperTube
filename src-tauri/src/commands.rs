@@ -72,8 +72,13 @@ pub async fn reveal_history_file(
     kind: crate::types::HistoryFileKind,
 ) -> CommandResult<()> {
     crate::wait_for_startup(&app).await;
-    let _operation = OperationGuard::reserve_history_reveal(&state)?;
-    Ok(crate::history_files::reveal(&app, id, kind)?)
+    let operation = OperationGuard::reserve_history_reveal(&state)?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        crate::history_files::reveal(&app, id, kind)
+    })
+    .await
+    .map_err(|e| format!("Gagal membuka lokasi file history: {e}"))??)
 }
 
 #[tauri::command]
@@ -178,15 +183,21 @@ pub async fn download_model(
 }
 
 #[tauri::command]
-pub async fn install_cuda_engine(app: AppHandle, state: State<'_, AppState>) -> CommandResult<()> {
+pub async fn install_cuda_engine(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    operation_id: Option<String>,
+) -> CommandResult<()> {
     crate::wait_for_startup(&app).await;
+    validate_progress_operation_id(operation_id.as_deref())?;
     let operation = OperationGuard::reserve_runtime_install(&state, "cuda".into())?;
     let preflight_cancelled = state.runtime_cancelled.clone();
     let _operation = run_preflight(operation, state.runtime_cancelled.clone(), move || {
         system::ensure_cuda_install_supported(Some(&preflight_cancelled))
     })
     .await?;
-    let result = models::install_cuda_engine(app, state.runtime_cancelled.clone()).await;
+    let result =
+        models::install_cuda_engine(app, state.runtime_cancelled.clone(), operation_id).await;
     Ok(result?)
 }
 
@@ -195,15 +206,18 @@ pub async fn install_accelerator(
     app: AppHandle,
     state: State<'_, AppState>,
     backend: String,
+    operation_id: Option<String>,
 ) -> CommandResult<()> {
     crate::wait_for_startup(&app).await;
+    validate_progress_operation_id(operation_id.as_deref())?;
     let operation = OperationGuard::reserve_runtime_install(&state, backend.clone())?;
     let preflight_backend = backend.clone();
     let _operation = run_preflight(operation, state.runtime_cancelled.clone(), move || {
         accelerators::ensure_install_memory(&preflight_backend)
     })
     .await?;
-    let result = accelerators::install(app, backend, state.runtime_cancelled.clone()).await;
+    let result =
+        accelerators::install(app, backend, state.runtime_cancelled.clone(), operation_id).await;
     Ok(result?)
 }
 
@@ -318,8 +332,10 @@ pub async fn start_transcription(
     request: TranscriptRequest,
     completion_message: Option<String>,
     notifications: Option<completion_notifications::TranscriptionNotifications>,
+    operation_id: Option<String>,
 ) -> CommandResult<TranscriptResult> {
     crate::wait_for_startup(&app).await;
+    validate_progress_operation_id(operation_id.as_deref())?;
     let mut job_guard = JobGuard::reserve(&state)?;
     let active_pid = state.active_pid.clone();
     let cancelled = state.cancelled.clone();
@@ -335,6 +351,7 @@ pub async fn start_transcription(
                 capability_probe,
                 request,
                 &mut job_guard,
+                operation_id.as_deref(),
             )
         });
         let result = completion_notifications::finish(
@@ -350,6 +367,13 @@ pub async fn start_transcription(
     })
     .await
     .map_err(|e| format!("Transcription task gagal: {e}"))??)
+}
+
+fn validate_progress_operation_id(operation_id: Option<&str>) -> Result<(), String> {
+    if operation_id.is_some_and(|id| id.is_empty() || id.len() > 64) {
+        return Err("Identitas operasi progress tidak valid.".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -430,8 +454,13 @@ pub async fn reveal_audio(
     path: String,
 ) -> CommandResult<()> {
     crate::wait_for_startup(&app).await;
-    let _operation = OperationGuard::reserve_history_reveal(&state)?;
-    Ok(history::reveal_audio(&app, &path)?)
+    let operation = OperationGuard::reserve_history_reveal(&state)?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        history::reveal_audio(&app, &path)
+    })
+    .await
+    .map_err(|e| format!("Gagal membuka lokasi audio history: {e}"))??)
 }
 
 #[cfg(test)]

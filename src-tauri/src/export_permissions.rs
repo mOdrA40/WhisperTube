@@ -1,7 +1,7 @@
 use std::{
     fs::{File, OpenOptions},
     io,
-    os::unix::fs::{fchown, MetadataExt, PermissionsExt},
+    os::unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
@@ -9,7 +9,10 @@ use std::{
 // abort publication; mode bits alone cannot represent ACLs or group ownership.
 pub fn preserve(target: &Path, output: &File) -> io::Result<()> {
     // No truncation: also require that the caller could write the old target.
-    let target = OpenOptions::new().write(true).open(target)?;
+    let target = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(target)?;
     let metadata = target.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(
@@ -34,7 +37,6 @@ pub fn preserve(target: &Path, output: &File) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 pub fn create_private(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
     linux::check_parent(path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "Folder staging tidak valid.")
     })?)?;

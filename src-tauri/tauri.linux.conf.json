@@ -1,0 +1,5 @@
+{
+  "bundle": {
+    "resources": ["runtime/linux/**/*", "../LICENSE", "../THIRD_PARTY_NOTICES.md"]
+  }
+}

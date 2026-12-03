@@ -25,8 +25,19 @@ const MIN_AVAILABLE_MEMORY_AFTER_START_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SYSTEM_PROBE_STDOUT_BYTES: usize = 1024 * 1024;
 pub const MIN_CUDA_DRIVER_VERSION: &str = "528.33";
 
-static NVIDIA_SMI_PROGRAM: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static NVIDIA_SELECTED_DEVICE: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
+static NVIDIA_SMI_PROGRAM: OnceLock<Mutex<Option<NvidiaSmiProbe>>> = OnceLock::new();
+const NVIDIA_SMI_MISSING_TTL: Duration = Duration::from_secs(15);
+
+struct NvidiaSmiProbe {
+    program: Option<String>,
+    checked: Instant,
+}
+
+impl NvidiaSmiProbe {
+    fn reusable(&self, now: Instant) -> bool {
+        self.program.is_some() || now.duration_since(self.checked) < NVIDIA_SMI_MISSING_TTL
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct GpuInfo {
@@ -46,7 +57,7 @@ pub struct UsageSnapshot {
     pub process_memory_bytes: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UsageTarget {
     pub backend: String,
     pub device_index: Option<usize>,
@@ -54,7 +65,7 @@ pub struct UsageTarget {
 
 pub struct UsageMonitor {
     snapshot: Arc<Mutex<UsageSnapshot>>,
-    target: Arc<Mutex<Option<UsageTarget>>>,
+    target: Arc<Mutex<Option<Arc<UsageTarget>>>>,
     process_id: Arc<Mutex<Option<u32>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -141,7 +152,7 @@ unsafe extern "system" {
 impl UsageMonitor {
     pub fn start() -> Self {
         let snapshot = Arc::new(Mutex::new(UsageSnapshot::default()));
-        let target = Arc::new(Mutex::new(None));
+        let target = Arc::new(Mutex::new(None::<Arc<UsageTarget>>));
         let process_id = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_snapshot = Arc::clone(&snapshot);
@@ -161,15 +172,20 @@ impl UsageMonitor {
                     memory_sampler = System::new();
                     sampled_pid = process_id;
                 }
-                let current = sample_usage_uncached(
+                let mut current = sample_usage_uncached(
                     &mut cpu_sampler,
                     &mut memory_sampler,
-                    target.as_ref(),
+                    target.as_deref(),
                     process_id,
                     &thread_stop,
                 );
-                if let Ok(mut cached) = thread_snapshot.lock() {
-                    *cached = current;
+                if let Ok(active) = thread_target.lock() {
+                    if !same_sample_target(target.as_ref(), active.as_ref()) {
+                        current.gpu_usage_percent = None;
+                    }
+                    if let Ok(mut cached) = thread_snapshot.lock() {
+                        *cached = current;
+                    }
                 }
                 let started = Instant::now();
                 while started.elapsed() < USAGE_SAMPLE_INTERVAL {
@@ -198,10 +214,16 @@ impl UsageMonitor {
 
     pub fn set_target(&self, backend: &str, device_index: Option<usize>) {
         if let Ok(mut target) = self.target.lock() {
-            *target = Some(UsageTarget {
+            let next = UsageTarget {
                 backend: backend.to_string(),
                 device_index,
-            });
+            };
+            if target.as_deref() != Some(&next) {
+                *target = Some(Arc::new(next));
+                if let Ok(mut snapshot) = self.snapshot.lock() {
+                    snapshot.gpu_usage_percent = None;
+                }
+            }
         }
     }
 
@@ -217,6 +239,17 @@ impl UsageMonitor {
 
     pub fn memory_pressure(&self) -> Option<String> {
         memory_pressure_message(&self.snapshot())
+    }
+}
+
+fn same_sample_target(
+    sampled: Option<&Arc<UsageTarget>>,
+    active: Option<&Arc<UsageTarget>>,
+) -> bool {
+    match (sampled, active) {
+        (None, None) => true,
+        (Some(sampled), Some(active)) => Arc::ptr_eq(sampled, active),
+        _ => false,
     }
 }
 
@@ -274,9 +307,7 @@ fn format_vram(memory_mb: Option<u64>) -> String {
 
 pub fn detect_nvidia(cancelled: Option<&AtomicBool>) -> Option<GpuInfo> {
     let devices = detect_nvidia_devices(cancelled);
-    let gpu = select_nvidia_device(&devices);
-    set_selected_nvidia_device(gpu.as_ref());
-    gpu
+    select_nvidia_device(&devices)
 }
 
 pub fn detect_nvidia_device(
@@ -395,8 +426,12 @@ fn select_nvidia_display_device(devices: &[GpuInfo]) -> Option<GpuInfo> {
     })
 }
 
-pub fn cuda_devices_by_preference(cancelled: Option<&AtomicBool>) -> Vec<GpuInfo> {
-    ordered_nvidia_devices(&detect_nvidia_devices(cancelled))
+pub fn cuda_inventory(cancelled: Option<&AtomicBool>) -> (Vec<GpuInfo>, Option<String>) {
+    let (devices, driver) = detect_nvidia_snapshot(cancelled);
+    (
+        ordered_nvidia_devices(&cuda_visible_nvidia_devices(&devices)),
+        driver,
+    )
 }
 
 pub fn configure_cuda_command(command: &mut Command, gpu: &GpuInfo) -> Result<(), String> {
@@ -483,15 +518,6 @@ fn ordered_nvidia_devices(devices: &[GpuInfo]) -> Vec<GpuInfo> {
             .then_with(|| left.device_index.cmp(&right.device_index))
     });
     visible
-}
-
-fn set_selected_nvidia_device(gpu: Option<&GpuInfo>) {
-    if let Ok(mut selected) = NVIDIA_SELECTED_DEVICE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-    {
-        *selected = gpu.and_then(|value| value.device_index);
-    }
 }
 
 fn cuda_visible_nvidia_devices(devices: &[GpuInfo]) -> Vec<GpuInfo> {
@@ -667,28 +693,38 @@ fn parse_nvidia_gpus(output: &[u8]) -> Option<GpuInfo> {
 fn nvidia_smi_program(cancelled: Option<&AtomicBool>) -> Option<String> {
     let cache = NVIDIA_SMI_PROGRAM.get_or_init(|| Mutex::new(None));
     if let Ok(cached) = cache.lock() {
-        if cached.is_some() {
-            return cached.clone();
+        if let Some(probe) = cached
+            .as_ref()
+            .filter(|probe| probe.reusable(Instant::now()))
+        {
+            return probe.program.clone();
         }
     }
-    let mut candidates = vec!["nvidia-smi".to_string()];
-    #[cfg(target_os = "windows")]
-    {
-        candidates.push(r"C:\Windows\System32\nvidia-smi.exe".into());
-        candidates.push(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe".into());
-    }
-    let found = candidates.into_iter().find(|program| {
-        let mut command = Command::new(program);
-        crate::process::hide_console(&mut command);
-        command.arg("--version");
-        command_output_with_timeout(command, Duration::from_secs(2), cancelled).is_some()
-    });
+    let candidates = [
+        "nvidia-smi",
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\System32\nvidia-smi.exe",
+        #[cfg(target_os = "windows")]
+        r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
+    ];
+    let found = candidates
+        .into_iter()
+        .find(|program| {
+            let mut command = Command::new(program);
+            crate::process::hide_console(&mut command);
+            command.arg("--version");
+            command_output_with_timeout(command, Duration::from_secs(2), cancelled).is_some()
+        })
+        .map(str::to_owned);
     if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return None;
     }
     if let Ok(mut cached) = cache.lock() {
-        *cached = found;
-        return cached.clone();
+        *cached = Some(NvidiaSmiProbe {
+            program: found.clone(),
+            checked: Instant::now(),
+        });
+        return found;
     }
     None
 }
@@ -1060,6 +1096,7 @@ fn command_output_with_timeout(
     })
 }
 
+#[cfg(target_os = "windows")]
 fn parse_percent(output: &[u8]) -> Option<f64> {
     String::from_utf8_lossy(output)
         .lines()
@@ -1088,7 +1125,7 @@ fn read_cpu_times() -> Option<CpuTimes> {
 }
 
 #[cfg(target_os = "windows")]
-fn sample_cpu_usage(sampler: &mut CpuSampler) -> Option<f64> {
+fn sample_cpu_usage(sampler: &mut CpuSampler, _stop: &AtomicBool) -> Option<f64> {
     let current = read_cpu_times()?;
     let previous = sampler.previous.replace(current)?;
     let total_delta = current.total.saturating_sub(previous.total);
@@ -1100,7 +1137,7 @@ fn sample_cpu_usage(sampler: &mut CpuSampler) -> Option<f64> {
 }
 
 #[cfg(target_os = "linux")]
-fn sample_cpu_usage(sampler: &mut CpuSampler) -> Option<f64> {
+fn sample_cpu_usage(sampler: &mut CpuSampler, _stop: &AtomicBool) -> Option<f64> {
     match fs::read_to_string("/proc/stat") {
         Ok(stat) => sampler.linux.sample(&stat),
         Err(_) => {
@@ -1112,11 +1149,11 @@ fn sample_cpu_usage(sampler: &mut CpuSampler) -> Option<f64> {
 }
 
 #[cfg(target_os = "macos")]
-fn sample_cpu_usage(_sampler: &mut CpuSampler) -> Option<f64> {
-    let mut command = Command::new("ps");
+fn sample_cpu_usage(_sampler: &mut CpuSampler, stop: &AtomicBool) -> Option<f64> {
+    let mut command = Command::new("/bin/ps");
     crate::process::hide_console(&mut command);
     command.args(["-A", "-o", "%cpu="]);
-    let output = command_output_with_timeout(command, Duration::from_secs(2), None)?;
+    let output = command_output_with_timeout(command, Duration::from_secs(2), Some(stop))?;
     let total: f64 = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| line.trim().parse::<f64>().ok())
@@ -1128,7 +1165,7 @@ fn sample_cpu_usage(_sampler: &mut CpuSampler) -> Option<f64> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn sample_cpu_usage(_sampler: &mut CpuSampler) -> Option<f64> {
+fn sample_cpu_usage(_sampler: &mut CpuSampler, _stop: &AtomicBool) -> Option<f64> {
     None
 }
 
@@ -1230,7 +1267,7 @@ fn sample_usage_uncached(
         memory_sampler.process(pid).map(|process| process.memory())
     });
     UsageSnapshot {
-        cpu_usage_percent: sample_cpu_usage(cpu_sampler),
+        cpu_usage_percent: sample_cpu_usage(cpu_sampler, stop),
         gpu_usage_percent: sample_gpu_usage(target, stop),
         available_memory_bytes: Some(memory_sampler.available_memory()),
         process_memory_bytes,
@@ -1262,7 +1299,6 @@ pub fn system_status(app: &AppHandle) -> Result<SystemStatus, String> {
     let nvidia_gpu = select_nvidia_display_device(&nvidia_devices);
     let cuda_devices = cuda_visible_nvidia_devices(&nvidia_devices);
     let cuda_gpu = select_nvidia_device(&cuda_devices);
-    set_selected_nvidia_device(cuda_gpu.as_ref().or(nvidia_gpu.as_ref()));
     let gpu = cuda_gpu
         .clone()
         .or_else(|| nvidia_gpu.clone())
@@ -1302,7 +1338,13 @@ pub fn system_status(app: &AppHandle) -> Result<SystemStatus, String> {
         .map(|info| info.name.clone())
         .or_else(|| vulkan_devices.first().map(|device| device.name.clone()));
     let accelerators = accelerators::catalog(app, vulkan_path);
-    let job_storage_bytes = crate::history::job_storage_bytes(app)?;
+    let job_storage_bytes = match crate::history::job_storage_bytes(app) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            eprintln!("WhisperTube: gagal membaca pemakaian storage job: {error}");
+            None
+        }
+    };
     let vulkan_installed = accelerators
         .iter()
         .any(|accelerator| accelerator.backend == "vulkan" && accelerator.installed);
@@ -1408,7 +1450,7 @@ pub fn system_status(app: &AppHandle) -> Result<SystemStatus, String> {
     let _ = runtime;
     Ok(SystemStatus {
         qwen_runtime: crate::qwen::installed(app),
-        qwen_backends: crate::qwen::supported_backends(),
+        qwen_backends: crate::qwen::advertised_backends(),
         yt_dlp,
         ffmpeg,
         cpu_engine,

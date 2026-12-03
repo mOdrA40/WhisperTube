@@ -1,0 +1,5 @@
+{
+  "bundle": {
+    "resources": ["runtime/windows/**/*", "../LICENSE", "../THIRD_PARTY_NOTICES.md"]
+  }
+}

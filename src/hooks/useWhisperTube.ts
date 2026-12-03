@@ -21,6 +21,7 @@ import {
   inspectLocalAudio,
   pickLocalAudio,
   installAppUpdate,
+  cancelAppUpdateDownload,
   listHistory,
   listJobCache as listJobCacheRequest,
   listModels,
@@ -68,6 +69,11 @@ const initialProgress: ProgressPayload = {
   cpuUsagePercent: null,
   gpuUsagePercent: null,
 };
+
+function createOperationId() {
+  return Array.from(crypto.getRandomValues(new Uint32Array(4)),
+    (part) => part.toString(16).padStart(8, "0")).join("");
+}
 
 const COOKIES_PATH_STORAGE_KEY = "whispertube.cookiesPath";
 type RefreshScope = "all" | "history" | "models" | "storage";
@@ -153,6 +159,8 @@ export function useWhisperTube() {
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const modelDownloadRequest = useRef<{ id: string; operationId: string } | null>(null);
+  const transcriptionOperation = useRef<string | null>(null);
+  const runtimeInstall = useRef<{ backend: string; operationId: string } | null>(null);
   const [downloadingModel, setDownloadingModel] = useState<Record<string, ModelDownloadPayload>>({});
   const [installingCuda, setInstallingCuda] = useState(false);
   const [cudaDownloadPercent, setCudaDownloadPercent] = useState(0);
@@ -171,7 +179,8 @@ export function useWhisperTube() {
   const [deletingModel, setDeletingModel] = useState(false);
   const appUpdateCheckRequest = useRef(0);
   const autoConfigured = useRef(false);
-  const refreshingSystemRef = useRef(false);
+  const refreshQueue = useRef<Promise<void>>(Promise.resolve());
+  const pendingRefreshes = useRef(new Map<RefreshScope, Promise<void>>());
   const copyTimeoutRef = useRef<number | null>(null);
   const copyRequestRef = useRef(0);
 
@@ -236,9 +245,7 @@ export function useWhisperTube() {
                 system.accelerators.some((accelerator) => accelerator.installed)),
   );
 
-  const refreshSystem = useCallback(async (scope: RefreshScope = "all") => {
-    if (refreshingSystemRef.current) return;
-    refreshingSystemRef.current = true;
+  const refreshSystemNow = useCallback(async (scope: RefreshScope) => {
     setRefreshingSystem(true);
     try {
       const historyRequest = scope === "all" || scope === "history"
@@ -280,6 +287,8 @@ export function useWhisperTube() {
       if (storageResult.status === "fulfilled" && storageResult.value !== null) {
         const bytes = storageResult.value;
         setSystem((previous) => previous && { ...previous, jobStorageBytes: bytes });
+      } else if (storageResult.status === "rejected") {
+        setSystem((previous) => previous && { ...previous, jobStorageBytes: null });
       }
 
       const failures = [systemResult, modelsResult, historyResult, storageResult]
@@ -287,10 +296,21 @@ export function useWhisperTube() {
         .map((result) => friendlyError(result.reason));
       if (failures.length > 0) throw new Error(failures.join(" "));
     } finally {
-      refreshingSystemRef.current = false;
       setRefreshingSystem(false);
     }
   }, []);
+
+  const refreshSystem = useCallback((scope: RefreshScope = "all") => {
+    const pending = pendingRefreshes.current.get(scope);
+    if (pending) return pending;
+    const run = () => refreshSystemNow(scope);
+    const request = refreshQueue.current.then(run, run).finally(() => {
+      pendingRefreshes.current.delete(scope);
+    });
+    pendingRefreshes.current.set(scope, request);
+    refreshQueue.current = request;
+    return request;
+  }, [refreshSystemNow]);
 
   const refreshSystemFromUi = useCallback(async () => {
     try {
@@ -357,7 +377,7 @@ export function useWhisperTube() {
       });
 
     ownSubscription(subscribeToProgress((payload) => {
-      if (disposed) return;
+      if (disposed || transcriptionOperation.current === null || payload.operationId !== transcriptionOperation.current) return;
       if (payload.stage === "transcribing" && transcriptionStartedAtRef.current === null) {
         transcriptionStartedAtRef.current = performance.now();
         setTranscriptionElapsedMs(0);
@@ -377,12 +397,14 @@ export function useWhisperTube() {
       setNetworkSpeedBytesPerSecond(payload.bytesPerSecond);
     }));
     ownSubscription(subscribeToCudaDownload((payload) => {
-      if (disposed) return;
+      const active = runtimeInstall.current;
+      if (disposed || active?.backend !== "cuda" || payload.operationId !== active.operationId) return;
       setCudaDownloadPercent(payload.percent);
       setNetworkSpeedBytesPerSecond(payload.bytesPerSecond);
     }));
     ownSubscription(subscribeToAcceleratorDownload((payload) => {
-      if (disposed) return;
+      const active = runtimeInstall.current;
+      if (disposed || !active || payload.backend !== active.backend || payload.operationId !== active.operationId) return;
       setAcceleratorDownloadPercent(payload.percent);
       setNetworkSpeedBytesPerSecond(payload.bytesPerSecond);
     }));
@@ -425,6 +447,28 @@ export function useWhisperTube() {
       setAppUpdateStatus("up-to-date");
     } catch (cause) {
       setAppUpdateStatus("available");
+      switch (errorCode(cause)) {
+        case "operation_cancelled":
+          break;
+        case "update_debian_dpkg_busy":
+          setAppUpdateError(t("update.debianDpkgBusy"));
+          break;
+        case "update_debian_version_changed":
+          setAppUpdateError(t("update.debianVersionChanged"));
+          break;
+        case "update_debian_package_incomplete":
+          setAppUpdateError(t("update.debianPackageIncomplete"));
+          break;
+        default:
+          setAppUpdateError(friendlyError(cause));
+      }
+    }
+  }
+
+  async function handleCancelAppUpdateDownload() {
+    try {
+      await cancelAppUpdateDownload();
+    } catch (cause) {
       setAppUpdateError(friendlyError(cause));
     }
   }
@@ -619,9 +663,7 @@ export function useWhisperTube() {
       setMetadata(await inspectMedia(url.trim(), cookiesPath));
     } catch (cause) {
       setMetadata(null);
-      const message = friendlyError(cause);
-      const normalizedMessage = message.toLowerCase();
-      if (normalizedMessage.includes("dibatalkan")) return;
+      if (errorCode(cause) === "operation_cancelled") return;
       setError(localizedMetadataError(cause, t));
     } finally {
       setInspecting(false);
@@ -644,7 +686,7 @@ export function useWhisperTube() {
       setMetadata(await inspectLocalAudio(path));
     } catch (cause) {
       const message = friendlyError(cause);
-      if (!message.toLowerCase().includes("dibatalkan")) setError(message);
+      if (errorCode(cause) !== "operation_cancelled") setError(message);
     } finally {
       setInspecting(false);
       setCancellingInspection(false);
@@ -653,8 +695,7 @@ export function useWhisperTube() {
 
   async function handleDownloadModel(id: string) {
     if (operationActive || modelDownloadRequest.current) return;
-    const operationId = Array.from(crypto.getRandomValues(new Uint32Array(4)),
-      (part) => part.toString(16).padStart(8, "0")).join("");
+    const operationId = createOperationId();
     modelDownloadRequest.current = { id, operationId };
     setError(null);
     setDownloadingModel((previous) => ({
@@ -667,7 +708,7 @@ export function useWhisperTube() {
     } catch (cause) {
       if (isQwenModel(id)) await refreshAfterMutationFailure();
       const message = friendlyError(cause);
-      if (!message.toLowerCase().includes("dibatalkan")) setError(message);
+      if (errorCode(cause) !== "operation_cancelled") setError(message);
     } finally {
       modelDownloadRequest.current = null;
       setNetworkSpeedBytesPerSecond(null);
@@ -735,7 +776,7 @@ export function useWhisperTube() {
   }
 
   async function handleInstallCuda() {
-    if (operationActive) return;
+    if (operationActive || runtimeInstall.current !== null) return;
     if (!system?.cudaSupported || !system.nvidia) {
       setError(t("error.cudaUnavailable"));
       return;
@@ -750,39 +791,45 @@ export function useWhisperTube() {
       setError(t("error.installerBusy"));
       return;
     }
+    const operationId = createOperationId();
+    runtimeInstall.current = { backend: "cuda", operationId };
     setError(null);
     setInstallingCuda(true);
     setCudaDownloadPercent(0);
     setNetworkSpeedBytesPerSecond(null);
     try {
-      await installCudaEngine();
+      await installCudaEngine(operationId).finally(() => { runtimeInstall.current = null; });
       await refreshAfterSuccessfulOperation();
     } catch (cause) {
       const message = friendlyError(cause);
-      if (!message.toLowerCase().includes("dibatalkan")) setError(message);
+      if (errorCode(cause) !== "operation_cancelled") setError(message);
     } finally {
+      runtimeInstall.current = null;
       setInstallingCuda(false);
       setNetworkSpeedBytesPerSecond(null);
     }
   }
 
   async function handleInstallAccelerator(backendToInstall: Exclude<BackendChoice, "auto" | "cpu" | "cuda">) {
-    if (operationActive) return;
+    if (operationActive || runtimeInstall.current !== null) return;
     if (installingCuda || installingAccelerator !== null) {
       setError(t("error.installerBusy"));
       return;
     }
+    const operationId = createOperationId();
+    runtimeInstall.current = { backend: backendToInstall, operationId };
     setError(null);
     setInstallingAccelerator(backendToInstall);
     setAcceleratorDownloadPercent(0);
     setNetworkSpeedBytesPerSecond(null);
     try {
-      await installAccelerator(backendToInstall);
+      await installAccelerator(backendToInstall, operationId).finally(() => { runtimeInstall.current = null; });
       await refreshAfterSuccessfulOperation();
     } catch (cause) {
       const message = friendlyError(cause);
-      if (!message.toLowerCase().includes("dibatalkan")) setError(message);
+      if (errorCode(cause) !== "operation_cancelled") setError(message);
     } finally {
+      runtimeInstall.current = null;
       setInstallingAccelerator(null);
       setNetworkSpeedBytesPerSecond(null);
     }
@@ -796,7 +843,7 @@ export function useWhisperTube() {
   }
 
   async function handleStartTranscription() {
-    if (operationActive || checkingResume) return;
+    if (operationActive || checkingResume || transcriptionOperation.current !== null) return;
     if (!metadata) {
       setError(t("error.videoCheckFirst"));
       return;
@@ -818,6 +865,8 @@ export function useWhisperTube() {
       return;
     }
 
+    const operationId = createOperationId();
+    transcriptionOperation.current = operationId;
     setBusy(true);
     transcriptionStartedAtRef.current = null;
     setTranscriptionElapsedMs(null);
@@ -854,19 +903,21 @@ export function useWhisperTube() {
         completedWithNote: { title: t("notification.noteTitle"), body: t("notification.noteBody") },
         failed: { title: t("notification.failedTitle"), body: t("notification.failedBody") },
         cancelled: { title: t("notification.cancelledTitle"), body: t("notification.cancelledBody") },
-      });
+      }, operationId);
+      transcriptionOperation.current = null;
       stopTranscriptionTimer();
       setCurrentResult(completedResult);
       setRetrySource(null);
       setSearchQuery("");
       await refreshAfterSuccessfulOperation("history");
     } catch (cause) {
+      transcriptionOperation.current = null;
+      stopTranscriptionTimer();
       await refreshAfterMutationFailure("storage");
       if (errorCode(cause) === "model_invalid") await refreshAfterMutationFailure("models");
       setRetrySource(JSON.stringify([metadata.webpageUrl, metadata.duration]));
       const message = friendlyError(cause);
-      const normalizedMessage = message.toLowerCase();
-      if (!normalizedMessage.includes("dibatalkan")) {
+      if (errorCode(cause) !== "operation_cancelled") {
         setError(
           errorCode(cause) === "media_source_cookie_file"
             ? t("error.sourceCookiesFile")
@@ -880,7 +931,6 @@ export function useWhisperTube() {
         );
       }
     } finally {
-      stopTranscriptionTimer();
       // Success commits a previously unfinished job; failure/cancel can also
       // create or change retry data. Keep the cache panel lazy, but never stale.
       setJobCache(null);
@@ -1164,6 +1214,7 @@ export function useWhisperTube() {
     clearAppUpdateError,
     checkForAppUpdate: handleCheckForAppUpdate,
     installAppUpdate: handleInstallAppUpdate,
+    cancelAppUpdateDownload: handleCancelAppUpdateDownload,
     startTranscription: handleStartTranscription,
     setComputeTarget: handleComputeTargetChange,
     cancelJob: handleCancelJob,

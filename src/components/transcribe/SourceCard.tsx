@@ -56,7 +56,11 @@ export function SourceCard({
                 type="text"
                 value={url}
                 onChange={(event) => onUrlChange(event.target.value)}
-                onKeyDown={(event) => event.key === "Enter" && !busy && !inspecting && onInspect()}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && !busy && !inspecting) {
+                    onInspect();
+                  }
+                }}
                 placeholder={t("source.placeholder")}
                 aria-label={t("source.urlLabel")}
                 disabled={busy || inspecting}

@@ -283,7 +283,7 @@ Log in to the relevant platform first. In WhisperTube, open **Settings → Sourc
 
 WhisperTube does not request site credentials or copy cookies into its database. It gives `yt-dlp` a temporary copy in application storage, which yt-dlp may update. The copy is removed when the process finishes; copies left by a crash are cleaned at the next startup. The original export is never rewritten. Extractor, authentication, anti-bot, and platform changes can still affect protected downloads; keeping `yt-dlp` current is the first line of defense.
 
-WhisperTube uses the cookies copy only for the local yt-dlp process. Browser encryption can prevent exporting usable cookies, so keep the file fresh and private.
+WhisperTube uses the same copy to resolve supported short links. It sends only unexpired cookies that match the domain and path of each validated HTTPS request. Browser encryption can prevent exporting usable cookies, so keep the file fresh and private.
 
 ## Build a Windows installer
 
@@ -412,7 +412,7 @@ Tauri selects the platform-specific app-local-data directory. WhisperTube stores
 - The frontend has no arbitrary shell execution capability.
 - External processes are launched by Rust with argument arrays, not concatenated shell commands.
 - Known model and accelerator downloads are verified with checksums before activation.
-- Imported cookies are read by yt-dlp only for the selected local job.
+- The short-link resolver and yt-dlp read imported cookies for the selected local operation.
 - Only one transcription job and one runtime installer can run at a time; job reservation is independent of child-process PID state.
 - Cancellation terminates the registered process tree through an owned Windows Job Object or a Unix process group. Shutdown uses the same ownership registry, so a stale PID is never used to terminate an unrelated process.
 - Failed/cancelled jobs preserve temporary progress for retry within the storage quota and orphan retention period; runtime bootstrap downloads are pinned and checksum-verified before activation.

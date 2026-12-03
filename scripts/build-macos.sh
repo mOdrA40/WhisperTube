@@ -18,7 +18,9 @@ for required in "$RUNTIME/ffmpeg" "$RUNTIME/yt-dlp" "$RUNTIME/cpu/whisper-cli" "
   fi
 done
 
-npm ci
+if [[ "${WHISPERTUBE_REUSE_PREPARED_NODE_MODULES:-}" != '1' ]]; then
+  npm ci
+fi
 # Include the DMG helper's output when hdiutil or packaging fails on a runner.
 build_args=(--verbose --bundles app,dmg)
 if [[ "${TAURI_CREATE_UPDATER_ARTIFACTS:-}" == "true" ]]; then

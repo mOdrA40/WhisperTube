@@ -86,6 +86,9 @@ pub enum Error {
     /// Installing the downloaded `.deb` package failed.
     #[error("Failed to install .deb package")]
     DebInstallFailed,
+    /// Package manager updates require a privilege-aware installer supplied by the app.
+    #[error("this update requires a trusted package installer")]
+    TrustedPackageInstallerRequired,
     /// The package manager could not install the downloaded Linux package.
     #[error("Failed to install package")]
     PackageInstallFailed,

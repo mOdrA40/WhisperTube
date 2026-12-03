@@ -65,6 +65,7 @@ type SettingsPageProps = {
   onCancelAccelerator: () => void;
   onCheckForUpdate: () => void;
   onInstallAppUpdate: () => void;
+  onCancelAppUpdateDownload?: () => void;
 };
 
 export function SettingsPage({
@@ -104,6 +105,7 @@ export function SettingsPage({
   onCancelAccelerator,
   onCheckForUpdate,
   onInstallAppUpdate,
+  onCancelAppUpdateDownload,
 }: SettingsPageProps) {
   const { language: uiLanguage, setLanguage: setUiLanguage, t } = useI18n();
   const [modelManagerProvider, setModelManagerProvider] = useState("openai");
@@ -745,7 +747,9 @@ export function SettingsPage({
             <span>{t("settings.jobStorage")}</span>
             <strong>
               {system
-                ? `${formatBytes(system.jobStorageBytes)} / ${formatBytes(system.jobStorageLimitBytes)}`
+                ? system.jobStorageBytes === null
+                  ? t("settings.jobStorageUnavailable")
+                  : `${formatBytes(system.jobStorageBytes)} / ${formatBytes(system.jobStorageLimitBytes)}`
                 : t("hardware.notDetected")}
             </strong>
           </div>
@@ -790,7 +794,7 @@ export function SettingsPage({
           </>
         ) : (
           <p className="settings-note">
-            {system?.gpuName && !system.nvidia ? t("settings.cudaUnavailable") : t("settings.noGpu")}
+            {system?.gpuName || system?.nvidia ? t("settings.cudaUnavailable") : t("settings.noGpu")}
           </p>
         )}
 
@@ -886,6 +890,11 @@ export function SettingsPage({
             <span className="settings-update-progress">
               {t("update.installing", { percent: Math.round(appUpdateProgress.percent) })}
             </span>
+          )}
+          {appUpdateStatus === "installing" && appUpdateProgress.downloading && onCancelAppUpdateDownload && (
+            <button type="button" className="secondary-button compact" onClick={onCancelAppUpdateDownload}>
+              {t("update.cancelDownload")}
+            </button>
           )}
         </div>
       </div>

@@ -1,13 +1,3 @@
-export const stageLabels = {
-  idle: "Siap",
-  downloading: "Mengunduh audio",
-  converting: "Menyiapkan audio",
-  transcribing: "Mentranskripsi",
-  finalizing: "Menyimpan hasil",
-  done: "Selesai",
-  error: "Gagal",
-} as const;
-
 export function formatLocalDate(isoDate: string, language: "en" | "id" | "zh") {
   const locale = { en: "en-US", id: "id-ID", zh: "zh-CN" }[language];
   return new Date(isoDate).toLocaleString(locale);

@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::process::{Command, ExitStatus};
 use std::{
     ffi::OsString,
+    future::Future,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -13,7 +14,7 @@ use tauri::AppHandle;
 use url::Url;
 
 use crate::{
-    cookies::CookieJar,
+    cookies::{CookieJar, ShortLinkCookies},
     paths::{is_regular_file, tool_path},
     transcription::MAX_MEDIA_DURATION_SECONDS,
     types::VideoMetadata,
@@ -30,6 +31,55 @@ struct SourceDefinition {
     label: &'static str,
     hosts: &'static [&'static str],
 }
+
+// Regional domains supported by the pinned yt-dlp Pinterest extractor.
+const PINTEREST_HOSTS: &[&str] = &[
+    "pinterest.com",
+    "pin.it",
+    "pinterest.at",
+    "pinterest.be",
+    "pinterest.ca",
+    "pinterest.ch",
+    "pinterest.cl",
+    "pinterest.co",
+    "pinterest.co.at",
+    "pinterest.co.in",
+    "pinterest.co.kr",
+    "pinterest.co.nz",
+    "pinterest.co.uk",
+    "pinterest.com.au",
+    "pinterest.com.bo",
+    "pinterest.com.ec",
+    "pinterest.com.mx",
+    "pinterest.com.pe",
+    "pinterest.com.py",
+    "pinterest.com.uy",
+    "pinterest.com.vn",
+    "pinterest.de",
+    "pinterest.dk",
+    "pinterest.ec",
+    "pinterest.es",
+    "pinterest.fr",
+    "pinterest.hu",
+    "pinterest.id",
+    "pinterest.ie",
+    "pinterest.in",
+    "pinterest.info",
+    "pinterest.it",
+    "pinterest.jp",
+    "pinterest.kr",
+    "pinterest.mx",
+    "pinterest.nl",
+    "pinterest.nz",
+    "pinterest.pe",
+    "pinterest.ph",
+    "pinterest.pt",
+    "pinterest.ru",
+    "pinterest.th",
+    "pinterest.tw",
+    "pinterest.uk",
+    "pinterest.vn",
+];
 
 const SOURCES: &[SourceDefinition] = &[
     SourceDefinition {
@@ -70,7 +120,7 @@ const SOURCES: &[SourceDefinition] = &[
     },
     SourceDefinition {
         label: "Pinterest",
-        hosts: &["pinterest.com", "pin.it"],
+        hosts: PINTEREST_HOSTS,
     },
     SourceDefinition {
         label: "LinkedIn",
@@ -163,7 +213,7 @@ enum MetadataRetryReason {
     TransientNetwork,
 }
 
-fn host_matches(host: &str, domain: &str) -> bool {
+pub(crate) fn host_matches(host: &str, domain: &str) -> bool {
     host == domain
         || host
             .strip_suffix(domain)
@@ -178,6 +228,10 @@ fn source_for_host(host: &str) -> Option<SourceDefinition> {
 }
 
 pub fn validate_media_url(raw: &str) -> Result<String, String> {
+    validated_media_url(raw).map(Into::into)
+}
+
+fn validated_media_url(raw: &str) -> Result<Url, String> {
     if raw.len() > MAX_MEDIA_URL_BYTES {
         return Err("URL video terlalu panjang.".into());
     }
@@ -192,11 +246,230 @@ pub fn validate_media_url(raw: &str) -> Result<String, String> {
     if source_for_host(&host).is_none() {
         return Err("Domain video ini belum termasuk platform yang didukung.".into());
     }
-    let safe_url = parsed.to_string();
-    if safe_url.len() > MAX_MEDIA_URL_BYTES {
+    if parsed.as_str().len() > MAX_MEDIA_URL_BYTES {
         return Err("URL video terlalu panjang.".into());
     }
-    Ok(safe_url)
+    Ok(parsed)
+}
+
+const SHORT_LINK_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SHORT_LINK_REDIRECTS: usize = 5;
+
+fn short_link_domains(url: &Url) -> Option<(&'static str, &'static str)> {
+    let host = url.host_str()?;
+    if host_matches(host, "redd.it")
+        || (host_matches(host, "reddit.com")
+            && (url.path().starts_with("/video/") || is_reddit_share_path(url.path())))
+    {
+        Some(("reddit.com", "redd.it"))
+    } else if host_matches(host, "instagr.am")
+        || host == "m.instagram.com"
+        || (host_matches(host, "instagram.com") && is_instagram_share_path(url.path()))
+    {
+        Some(("instagram.com", "instagr.am"))
+    } else if host_matches(host, "pin.it")
+        || (host == "api.pinterest.com" && url.path().starts_with("/url_shortener/"))
+    {
+        Some(("pinterest.com", "pin.it"))
+    } else if host_matches(host, "fb.watch")
+        || (host_matches(host, "facebook.com") && is_facebook_share_path(url.path()))
+    {
+        Some(("facebook.com", "fb.watch"))
+    } else if host_matches(host, "b23.tv") {
+        Some(("bilibili.com", "b23.tv"))
+    } else {
+        None
+    }
+}
+
+fn is_reddit_share_path(path: &str) -> bool {
+    path.strip_prefix("/r/")
+        .and_then(|path| path.strip_suffix('/').unwrap_or(path).split_once("/s/"))
+        .is_some_and(|(subreddit, token)| {
+            !subreddit.is_empty()
+                && !token.is_empty()
+                && !subreddit.contains('/')
+                && !token.contains('/')
+        })
+}
+
+fn is_instagram_share_path(path: &str) -> bool {
+    path.strip_prefix("/share/")
+        .and_then(|path| path.strip_suffix('/').unwrap_or(path).split_once('/'))
+        .is_some_and(|(kind, token)| {
+            matches!(kind, "p" | "reel") && !token.is_empty() && !token.contains('/')
+        })
+}
+
+fn is_facebook_share_path(path: &str) -> bool {
+    path.strip_prefix("/share/")
+        .and_then(|path| path.strip_suffix('/').unwrap_or(path).split_once('/'))
+        .is_some_and(|(kind, token)| {
+            matches!(kind, "p" | "r" | "v") && !token.is_empty() && !token.contains('/')
+        })
+}
+
+async fn follow_short_link<F: Future<Output = Result<String, String>>>(
+    mut url: Url,
+    (platform, shortener): (&str, &str),
+    cookies: &ShortLinkCookies,
+    mut fetch_location: impl FnMut(Url, Option<reqwest::header::HeaderValue>) -> F,
+) -> Result<Url, String> {
+    for _ in 0..MAX_SHORT_LINK_REDIRECTS {
+        let cookie = cookies
+            .header_for(&url)
+            .map_err(|error| format!("{SOURCE_COOKIE_FILE_ERROR_PREFIX}{error}"))?;
+        let location = fetch_location(url.clone(), cookie).await?;
+        let next = url
+            .join(&location)
+            .ok()
+            .and_then(|target| validated_media_url(target.as_str()).ok())
+            .ok_or_else(|| {
+                format!("{SOURCE_INPUT_ERROR_PREFIX}Tujuan tautan pendek tidak valid.")
+            })?;
+        let host = next.host_str().unwrap_or_default();
+        let same_platform = source_for_host(host).is_some_and(|source| {
+            source.hosts.contains(&platform) && source.hosts.contains(&shortener)
+        });
+        if next.port().is_some() || !same_platform {
+            return Err(format!(
+                "{SOURCE_INPUT_ERROR_PREFIX}Tautan pendek mengarah ke luar platform yang diizinkan."
+            ));
+        }
+        if short_link_domains(&next).is_none() {
+            return Ok(next);
+        }
+        url = next;
+    }
+    Err(format!(
+        "{SOURCE_INPUT_ERROR_PREFIX}Tautan pendek melewati batas pengalihan."
+    ))
+}
+
+pub(crate) fn resolve_media_url(
+    raw: &str,
+    cookie_jar: &CookieJar,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
+    let url =
+        validated_media_url(raw).map_err(|error| format!("{SOURCE_INPUT_ERROR_PREFIX}{error}"))?;
+    resolve_validated_media_url(url, cookie_jar, cancelled)
+}
+
+fn resolve_validated_media_url(
+    url: Url,
+    cookie_jar: &CookieJar,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
+    crate::io_cancel::check(cancelled)?;
+    let Some(domains) = short_link_domains(&url) else {
+        return Ok(url.into());
+    };
+    if url.port().is_some() {
+        return Err(format!(
+            "{SOURCE_INPUT_ERROR_PREFIX}Port tautan pendek tidak diizinkan."
+        ));
+    }
+    let cookies = cookie_jar
+        .short_link_cookies(domains, cancelled)
+        .map_err(|error| {
+            if crate::io_cancel::is_cancellation_error(&error) {
+                error
+            } else {
+                format!("{SOURCE_COOKIE_FILE_ERROR_PREFIX}{error}")
+            }
+        })?;
+    tauri::async_runtime::block_on(resolve_short_link(url, domains, &cookies, cancelled))
+}
+
+async fn resolve_short_link(
+    url: Url,
+    domains: (&str, &str),
+    cookies: &ShortLinkCookies,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("WhisperTube/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| {
+            format!(
+                "Gagal menyiapkan klien tautan pendek: {}",
+                error.without_url()
+            )
+        })?;
+    resolve_short_link_with_fetch(url, domains, cookies, cancelled, |url, cookie| {
+        let mut request = client.get(url);
+        if let Some(cookie) = cookie {
+            request = request.header(reqwest::header::COOKIE, cookie);
+        }
+        async move {
+            let response = request.send().await.map_err(|error| {
+                format!(
+                    "{SOURCE_TRANSIENT_ERROR_PREFIX}Gagal membuka tautan pendek: {}",
+                    error.without_url()
+                )
+            })?;
+            short_link_location(response.url(), response.status(), response.headers())
+        }
+    })
+    .await
+}
+
+fn short_link_location(
+    url: &Url,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Result<String, String> {
+    if !status.is_redirection() {
+        let status = format!("HTTP Error {}", status.as_u16());
+        let prefix = metadata_error_prefix(url.as_str(), &status);
+        return Err(format!(
+            "{prefix}Tautan pendek tidak memberikan pengalihan ({status})."
+        ));
+    }
+    headers
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty() && value.len() <= MAX_MEDIA_URL_BYTES)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{SOURCE_INPUT_ERROR_PREFIX}Tujuan tautan pendek tidak tersedia."))
+}
+
+async fn resolve_short_link_with_fetch<F: Future<Output = Result<String, String>>>(
+    url: Url,
+    domains: (&str, &str),
+    cookies: &ShortLinkCookies,
+    cancelled: &AtomicBool,
+    mut fetch_location: impl FnMut(Url, Option<reqwest::header::HeaderValue>) -> F,
+) -> Result<String, String> {
+    let mut attempt = 1;
+    loop {
+        let redirect = follow_short_link(url.clone(), domains, cookies, &mut fetch_location);
+        let result = tokio::select! {
+            biased;
+            _ = crate::network::cancellation_signal(cancelled) => return Err("Proses dibatalkan.".into()),
+            result = tokio::time::timeout(SHORT_LINK_TIMEOUT, redirect) => result.unwrap_or_else(|_| {
+                Err(format!("{SOURCE_TRANSIENT_ERROR_PREFIX}Waktu membuka tautan pendek habis."))
+            }),
+        };
+        match result {
+            Err(error)
+                if attempt < METADATA_MAX_ATTEMPTS
+                    && (error.starts_with(SOURCE_TRANSIENT_ERROR_PREFIX)
+                        || error.starts_with(SOURCE_RATE_LIMITED_ERROR_PREFIX)) =>
+            {
+                crate::io_cancel::sleep_async(
+                    METADATA_RETRY_BASE_DELAY * attempt as u32,
+                    cancelled,
+                )
+                .await?;
+                attempt += 1;
+            }
+            result => return result.map(Into::into),
+        }
+    }
 }
 
 pub(crate) fn validate_media_duration(duration: f64, is_live: bool) -> Result<(), String> {
@@ -259,6 +532,13 @@ pub(crate) fn is_youtube_url(raw: &str) -> bool {
             })
         })
 }
+
+pub(crate) const YT_DLP_EXTRACTOR_ARGS: [&str; 4] = [
+    "--ignore-config",
+    "--no-plugin-dirs",
+    "--use-extractors",
+    "default,-generic.*",
+];
 
 pub(crate) fn download_media_filter(url: &str) -> String {
     // Missing duration is permitted only on concrete VOD routes that are
@@ -832,8 +1112,8 @@ pub async fn inspect_media(
     active_pid: Arc<Mutex<Option<u32>>>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<VideoMetadata, String> {
-    let safe_url =
-        validate_media_url(&url).map_err(|error| format!("{SOURCE_INPUT_ERROR_PREFIX}{error}"))?;
+    let url =
+        validated_media_url(&url).map_err(|error| format!("{SOURCE_INPUT_ERROR_PREFIX}{error}"))?;
     let yt_dlp = tool_path(&app, "yt-dlp")?;
     if !is_regular_file(&yt_dlp) {
         return Err(format!(
@@ -852,14 +1132,15 @@ pub async fn inspect_media(
                     format!("{SOURCE_COOKIE_FILE_ERROR_PREFIX}{error}")
                 }
             })?;
+        let safe_url = resolve_validated_media_url(url, &cookie_jar, &cancelled)?;
         let runtime_args = source_js_runtime_args(&safe_url, &active_pid, &cancelled)?;
         let output = {
             let mut attempt = 0;
             loop {
                 attempt += 1;
                 let mut command = Command::new(&yt_dlp);
+                command.args(YT_DLP_EXTRACTOR_ARGS);
                 command.args([
-                    "--ignore-config",
                     "--print",
                     METADATA_PRINT_TEMPLATE,
                     "--skip-download",
@@ -932,6 +1213,437 @@ pub async fn inspect_media(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn short_link_retries_http_503_before_following_a_redirect() {
+        use reqwest::{header, StatusCode};
+
+        let start = super::validated_media_url("https://pin.it/example").unwrap();
+        let cookies = super::ShortLinkCookies::default();
+        let cancelled = super::AtomicBool::new(false);
+        let target = "https://www.pinterest.com/pin/123/";
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::LOCATION, header::HeaderValue::from_static(target));
+        let mut statuses = [StatusCode::SERVICE_UNAVAILABLE, StatusCode::FOUND].into_iter();
+        let resolved = super::resolve_short_link_with_fetch(
+            start.clone(),
+            super::short_link_domains(&start).unwrap(),
+            &cookies,
+            &cancelled,
+            |url, _| {
+                assert_eq!(url, start);
+                std::future::ready(super::short_link_location(
+                    &url,
+                    statuses.next().expect("unexpected request"),
+                    &headers,
+                ))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved, target);
+        assert!(statuses.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn short_link_stops_on_permanent_error_or_cancellation_during_retry() {
+        use reqwest::{header::HeaderMap, StatusCode};
+
+        let start = super::validated_media_url("https://pin.it/example").unwrap();
+        let cookies = super::ShortLinkCookies::default();
+        for (status, cancel) in [
+            (StatusCode::FORBIDDEN, false),
+            (StatusCode::TOO_MANY_REQUESTS, true),
+        ] {
+            let token = super::AtomicBool::new(false);
+            let mut calls = 0;
+            let error = super::resolve_short_link_with_fetch(
+                start.clone(),
+                super::short_link_domains(&start).unwrap(),
+                &cookies,
+                &token,
+                |url, _| {
+                    calls += 1;
+                    token.store(cancel, super::Ordering::SeqCst);
+                    std::future::ready(super::short_link_location(&url, status, &HeaderMap::new()))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(calls, 1);
+            if cancel {
+                assert!(crate::io_cancel::is_cancellation_error(&error));
+            } else {
+                assert!(error.starts_with(super::SOURCE_BLOCKED_ERROR_PREFIX));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn short_link_retry_budget_is_finite() {
+        use reqwest::{header::HeaderMap, StatusCode};
+
+        let start = super::validated_media_url("https://pin.it/example").unwrap();
+        let cookies = super::ShortLinkCookies::default();
+        let cancelled = super::AtomicBool::new(false);
+        let mut calls = 0;
+        let error = super::resolve_short_link_with_fetch(
+            start.clone(),
+            super::short_link_domains(&start).unwrap(),
+            &cookies,
+            &cancelled,
+            |url, _| {
+                calls += 1;
+                std::future::ready(super::short_link_location(
+                    &url,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &HeaderMap::new(),
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls, super::METADATA_MAX_ATTEMPTS);
+        assert!(error.starts_with(super::SOURCE_RATE_LIMITED_ERROR_PREFIX));
+    }
+
+    #[tokio::test]
+    async fn short_media_links_resolve_to_platform_extractor_urls() {
+        use super::{follow_short_link, short_link_domains, validated_media_url, ShortLinkCookies};
+
+        let cookies = ShortLinkCookies::default();
+        let cases = [
+            &[
+                "https://redd.it/6rrwyj",
+                "https://www.reddit.com/comments/6rrwyj",
+            ][..],
+            &[
+                "https://v.redd.it/zv89llsvexdz",
+                "https://www.reddit.com/video/zv89llsvexdz",
+                "https://www.reddit.com/r/videos/comments/6rrwyj/",
+            ],
+            &[
+                "https://www.reddit.com/r/videos/s/Q8aq74hmbe/?utm_source=share",
+                "https://www.reddit.com/r/videos/comments/6rrwyj/",
+            ],
+            &[
+                "https://instagr.am/p/BsmchkrFN-q/",
+                "https://www.instagram.com/p/BsmchkrFN-q/?short_redirect=1",
+            ],
+            &[
+                "https://m.instagram.com/reel/Chunk8-jurw/",
+                "https://www.instagram.com/reel/Chunk8-jurw/",
+            ],
+            &[
+                "https://www.instagram.com/share/reel/_69O6RoGd/",
+                "https://m.instagram.com/reel/DB0YWyzPdcX/?igsh=example",
+                "https://www.instagram.com/reel/DB0YWyzPdcX/?igsh=example",
+            ],
+            &[
+                "https://www.instagram.com/share/reel/_69O6RoGd",
+                "https://www.instagram.com/reel/DB0YWyzPdcX/",
+            ],
+            &[
+                "https://www.instagram.com/share/reel/_69O6RoGd/?igsh=example",
+                "https://www.instagram.com/reel/DB0YWyzPdcX/",
+            ],
+            &[
+                "https://www.instagram.com/share/p/_o22CKDyw",
+                "https://www.instagram.com/reel/DIxIO-ATiiv/",
+            ],
+            &[
+                "https://www.instagram.com/share/p/BAKO-f_Mje/?igsh=example",
+                "https://www.instagram.com/p/DDwv5NgM0XU/",
+            ],
+            &[
+                "https://pin.it/1IDcxxi",
+                "https://api.pinterest.com/url_shortener/1IDcxxi/redirect/",
+                "https://www.pinterest.com/pin/1084663891475263837/sent/",
+            ],
+            &[
+                "https://pin.it/L5rTJI5D0",
+                "https://api.pinterest.com/url_shortener/L5rTJI5D0/redirect/",
+                "https://www.pinterest.co.uk/pin/1017813584540912690/sent/",
+            ],
+            &[
+                "https://pin.it/example",
+                "https://www.pinterest.de/pin/1084663891475263837/",
+            ],
+            &[
+                "https://pin.it/info-example",
+                "https://api.pinterest.com/url_shortener/info-example/redirect/",
+                "https://www.pinterest.info/pin/664281013778109217/",
+            ],
+            &[
+                "https://fb.watch/vAbcDefghi/",
+                "https://www.facebook.com/watch/?v=974159357849080",
+            ],
+            &[
+                "https://www.facebook.com/share/r/AbC123/?mibextid=example",
+                "https://www.facebook.com/reel/123456789/",
+            ],
+            &[
+                "https://m.facebook.com/share/v/DeF456",
+                "https://www.facebook.com/example/videos/987654321/",
+            ],
+            &[
+                "https://www.facebook.com/share/p/GhI789/?mibextid=example",
+                "https://www.facebook.com/groups/example/posts/987654321/",
+            ],
+            &[
+                "https://b23.tv/abCDef1",
+                "https://www.bilibili.com/video/BV1GJ411x7h7",
+            ],
+        ];
+
+        for chain in cases {
+            let url = validated_media_url(chain[0]).unwrap();
+            let domains = short_link_domains(&url).unwrap();
+            let mut redirects = chain.windows(2);
+            let resolved = follow_short_link(url, domains, &cookies, |request, cookie| {
+                let hop = redirects.next().expect("unexpected request");
+                assert_eq!(request.as_str(), hop[0]);
+                assert!(cookie.is_none());
+                std::future::ready(Ok(hop[1].to_owned()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(resolved.as_str(), *chain.last().unwrap());
+            assert!(redirects.next().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn reddit_share_paths_only_follow_redirects_within_reddit() {
+        use super::{follow_short_link, short_link_domains, validated_media_url, ShortLinkCookies};
+
+        let cookies = ShortLinkCookies::default();
+        let url = validated_media_url("https://reddit.com/r/videos/s/Q8aq74hmbe").unwrap();
+        let domains = short_link_domains(&url).unwrap();
+        for target in [
+            "https://www.youtube.com/watch?v=example",
+            "https://www.pinterest.co.uk/pin/1017813584540912690/",
+            "https://reddit.com.evil.example/r/videos/comments/6rrwyj/",
+            "http://reddit.com/r/videos/comments/6rrwyj/",
+        ] {
+            let mut calls = 0;
+            let error = follow_short_link(url.clone(), domains, &cookies, |request, _| {
+                assert_eq!(request, url);
+                calls += 1;
+                std::future::ready(Ok(target.to_owned()))
+            })
+            .await
+            .unwrap_err();
+            assert!(error.starts_with(super::SOURCE_INPUT_ERROR_PREFIX));
+            assert_eq!(calls, 1);
+        }
+
+        for path in [
+            "/r/videos/comments/6rrwyj/",
+            "/r/videos/s/",
+            "/r//s/Q8aq74hmbe",
+            "/r/videos/s/Q8aq74hmbe/extra",
+        ] {
+            let url = validated_media_url(&format!("https://reddit.com{path}")).unwrap();
+            assert!(short_link_domains(&url).is_none(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn short_media_links_validate_each_redirect_before_requesting_it() {
+        use super::{follow_short_link, short_link_domains, validated_media_url, ShortLinkCookies};
+
+        let cookies = ShortLinkCookies::default();
+        let url = validated_media_url("https://pin.it/example").unwrap();
+        let domains = short_link_domains(&url).unwrap();
+        for target in [
+            "https://www.reddit.com/comments/6rrwyj",
+            "http://www.pinterest.com/pin/123/",
+            "https://www.pinterest.com:444/pin/123/",
+            "https://user@www.pinterest.com/pin/123/",
+            "http://www.pinterest.co.uk/pin/123/",
+            "https://www.pinterest.co.uk:444/pin/123/",
+            "https://user@www.pinterest.co.uk/pin/123/",
+            "https://www.pinterest.co.uk.example/pin/123/",
+            "https://notpinterest.co.uk/pin/123/",
+        ] {
+            let mut calls = 0;
+            let error = follow_short_link(url.clone(), domains, &cookies, |request, _| {
+                assert_eq!(request, url);
+                calls += 1;
+                std::future::ready(Ok(target.to_owned()))
+            })
+            .await
+            .unwrap_err();
+            assert!(error.starts_with(super::SOURCE_INPUT_ERROR_PREFIX));
+            assert_eq!(calls, 1);
+        }
+
+        let mut calls = 0;
+        let error = follow_short_link(url, domains, &cookies, |request, _| {
+            assert_eq!(
+                request.path(),
+                if calls == 0 { "/example" } else { "/loop" }
+            );
+            calls += 1;
+            std::future::ready(Ok("/loop".into()))
+        })
+        .await
+        .unwrap_err();
+        assert!(error.contains("batas pengalihan"));
+        assert_eq!(calls, super::MAX_SHORT_LINK_REDIRECTS);
+    }
+
+    #[tokio::test]
+    async fn facebook_bilibili_and_instagram_short_links_reject_disallowed_redirects() {
+        use super::{follow_short_link, short_link_domains, validated_media_url, ShortLinkCookies};
+
+        let cookies = ShortLinkCookies::default();
+        for (source, target) in [
+            (
+                "https://fb.watch/example/",
+                "https://www.bilibili.com/video/BV1GJ411x7h7",
+            ),
+            (
+                "https://www.facebook.com/share/r/AbC123/",
+                "https://www.youtube.com/watch?v=example",
+            ),
+            (
+                "https://www.facebook.com/share/p/GhI789/",
+                "https://www.youtube.com/watch?v=example",
+            ),
+            (
+                "https://m.facebook.com/share/v/DeF456/",
+                "https://www.facebook.com.evil.example/watch/?v=987654321",
+            ),
+            (
+                "https://m.facebook.com/share/v/DeF456/",
+                "http://www.facebook.com/watch/?v=987654321",
+            ),
+            (
+                "https://www.facebook.com/share/r/AbC123/",
+                "https://www.facebook.com:444/reel/123456789/",
+            ),
+            (
+                "https://b23.tv/example",
+                "https://www.facebook.com/watch/?v=974159357849080",
+            ),
+            (
+                "https://www.instagram.com/share/p/_o22CKDyw",
+                "https://www.youtube.com/watch?v=example",
+            ),
+        ] {
+            let url = validated_media_url(source).unwrap();
+            let domains = short_link_domains(&url).unwrap();
+            let mut calls = 0;
+            let error = follow_short_link(url, domains, &cookies, |request, _| {
+                assert_eq!(request.as_str(), source);
+                calls += 1;
+                std::future::ready(Ok(target.to_owned()))
+            })
+            .await
+            .unwrap_err();
+            assert!(error.starts_with(super::SOURCE_INPUT_ERROR_PREFIX));
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn only_supported_facebook_share_paths_trigger_resolution() {
+        use super::{short_link_domains, validated_media_url};
+
+        for path in [
+            "/share/r/",
+            "/share/v/DeF456/extra",
+            "/share/p/",
+            "/share/p/GhI789/extra",
+            "/reel/123456789/",
+        ] {
+            let url = validated_media_url(&format!("https://www.facebook.com{path}")).unwrap();
+            assert!(short_link_domains(&url).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn only_supported_instagram_share_paths_trigger_resolution() {
+        use super::{short_link_domains, validated_media_url};
+
+        for path in [
+            "/share/reel/",
+            "/share/reel/_69O6RoGd/extra",
+            "/share/p/",
+            "/share/p/_o22CKDyw/extra",
+            "/share/story/example/",
+            "/reel/DB0YWyzPdcX/",
+            "/p/DDwv5NgM0XU/",
+        ] {
+            let url = validated_media_url(&format!("https://www.instagram.com{path}")).unwrap();
+            assert!(short_link_domains(&url).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn resolve_media_url_preserves_ordinary_urls_and_cancellation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cancelled = AtomicBool::new(false);
+        let cookie_jar = super::CookieJar::default();
+        let url = "https://www.reddit.com/r/videos/comments/6rrwyj/";
+        assert_eq!(
+            super::resolve_media_url(url, &cookie_jar, &cancelled).unwrap(),
+            url
+        );
+        cancelled.store(true, Ordering::SeqCst);
+        let error = super::resolve_media_url("https://pin.it/example", &cookie_jar, &cancelled)
+            .unwrap_err();
+        assert!(crate::io_cancel::is_cancellation_error(&error));
+    }
+
+    #[tokio::test]
+    async fn short_link_requires_and_scopes_the_imported_session_on_each_hop() {
+        use super::{follow_short_link, short_link_domains, validated_media_url, ShortLinkCookies};
+        use std::sync::atomic::AtomicBool;
+
+        let url = validated_media_url("https://www.facebook.com/share/p/GhI789/").unwrap();
+        let domains = short_link_domains(&url).unwrap();
+        let fixture = concat!(
+            "# Netscape HTTP Cookie File\r\n",
+            "#HttpOnly_.facebook.com\tTRUE\t/\tTRUE\t0\tsession\tfake-facebook\r\n",
+            "fb.watch\tFALSE\t/\tTRUE\t0\tsession\tfake-shortener\n",
+            "youtube.com\tTRUE\t/\tTRUE\t0\tsession\tfake-unrelated\n"
+        );
+        let cookies =
+            ShortLinkCookies::read(fixture.as_bytes(), domains, &AtomicBool::new(false)).unwrap();
+        let mut requests = 0;
+        let resolved = follow_short_link(url, domains, &cookies, |request, cookie| {
+            let (host, expected, target) = match requests {
+                0 => (
+                    "www.facebook.com",
+                    "session=fake-facebook",
+                    "https://fb.watch/second/",
+                ),
+                1 => (
+                    "fb.watch",
+                    "session=fake-shortener",
+                    "https://www.facebook.com/example/posts/987654321/",
+                ),
+                _ => panic!("unexpected redirect"),
+            };
+            assert_eq!(request.host_str(), Some(host));
+            let cookie = cookie.expect("redirect requires a matching session");
+            assert_eq!(cookie, expected);
+            assert!(cookie.is_sensitive());
+            requests += 1;
+            std::future::ready(Ok(target.into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(requests, 2);
+        assert_eq!(
+            resolved.as_str(),
+            "https://www.facebook.com/example/posts/987654321/"
+        );
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn yt_dlp_runtime_arguments_preserve_non_unicode_paths() {
@@ -1353,6 +2065,7 @@ mod tests {
             "https://www.facebook.com/reel/123",
             "https://www.instagram.com/reel/123/",
             "https://www.reddit.com/r/test/comments/abc/video/",
+            "https://www.pinterest.info/pin/664281013778109217/",
         ] {
             assert!(
                 validate_media_url(url).is_ok(),

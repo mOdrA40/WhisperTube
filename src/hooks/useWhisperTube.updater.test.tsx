@@ -6,6 +6,8 @@ import { I18nProvider } from "../i18n";
 import { useWhisperTube } from "./useWhisperTube";
 import { disposeAppUpdate } from "../services/tauri";
 
+let installRejection: unknown;
+
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
   Channel: class<T> { constructor(public onmessage: (payload: T) => void) {} },
@@ -20,6 +22,7 @@ beforeEach(async () => {
   await disposeAppUpdate();
   window.localStorage.clear();
   vi.clearAllMocks();
+  installRejection = new Error("fixture download failed");
   vi.mocked(invoke).mockImplementation(async (command) => {
     switch (command) {
       case "system_status":
@@ -35,11 +38,49 @@ beforeEach(async () => {
       case "list_history":
         return { items: [], hasMore: false, totalCount: 0 } as never;
       case "install_app_update":
-        throw new Error("fixture download failed");
+        throw installRejection;
       default:
         throw new Error("Unexpected IPC command in updater regression: " + command);
     }
   });
+});
+
+it("returns to the available update when the system authorization dialog is dismissed", async () => {
+  installRejection = { code: "operation_cancelled", detail: "Pembaruan dibatalkan." };
+  const close = vi.fn().mockResolvedValue(undefined);
+  vi.mocked(check).mockResolvedValueOnce({ version: "0.3.0", body: "Fixture update", date: null, rid: 42, close } as unknown as Update);
+  const { result } = renderHook(() => useWhisperTube(), { wrapper: I18nProvider });
+  await waitFor(() => {
+    expect(result.current.appUpdate?.version).toBe("0.3.0");
+    expect(result.current.operationActive).toBe(false);
+  });
+
+  await act(async () => result.current.installAppUpdate());
+  expect(result.current.appUpdateStatus).toBe("available");
+  expect(result.current.appUpdateError).toBeNull();
+  expect(result.current.appUpdate?.version).toBe("0.3.0");
+  expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "install_app_update")).toHaveLength(1);
+});
+
+it.each([
+  ["update_debian_dpkg_busy", "APT or another package manager is using dpkg. Wait for it to finish, then retry the update."],
+  ["update_debian_version_changed", "The installed WhisperTube version changed. Restart the app before retrying the update."],
+  ["update_debian_package_incomplete", "dpkg did not complete the update. Try again, or install the official .deb using your system package manager."],
+])("shows safe recovery guidance for %s and leaves the update available", async (code, message) => {
+  window.localStorage.setItem("whispertube.ui-language", "en");
+  installRejection = { code, detail: null };
+  const close = vi.fn().mockResolvedValue(undefined);
+  vi.mocked(check).mockResolvedValueOnce({ version: "0.3.0", body: "Fixture update", date: null, rid: 42, close } as unknown as Update);
+  const { result } = renderHook(() => useWhisperTube(), { wrapper: I18nProvider });
+  await waitFor(() => {
+    expect(result.current.appUpdate?.version).toBe("0.3.0");
+    expect(result.current.operationActive).toBe(false);
+  });
+
+  await act(async () => result.current.installAppUpdate());
+  expect(result.current.appUpdateStatus).toBe("available");
+  expect(result.current.appUpdate?.version).toBe("0.3.0");
+  expect(result.current.appUpdateError).toBe(message);
 });
 
 afterEach(async () => {

@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { verifyPinnedFfmpeg, verifyPinnedYtDlp } from "./runtime-integrity.mjs";
+import { verifyPinnedFfmpeg, verifyPinnedYtDlp, verifyWhisperRuntime } from "./runtime-integrity.mjs";
 
 const platform = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux";
 const root = join(process.cwd(), "src-tauri", "runtime", platform);
@@ -59,6 +59,8 @@ function allowed(relativePath) {
   if (value === ".gitkeep") return true;
   if (process.platform === "win32" && (value === "ffmpeg.exe" || value === "yt-dlp.exe")) return true;
   if (process.platform !== "win32" && (value === "ffmpeg" || value === "yt-dlp" || value === ".ffmpeg-pin")) return true;
+  if (process.platform !== "win32" && /^cpu\/\.whisper-pin$/.test(value)) return true;
+  if (process.platform === "darwin" && value === "metal/.whisper-pin") return true;
   if (process.platform === "win32") {
     return value === "cpu/.gitkeep"
       || value === "cpu/whisper-cli.exe"
@@ -124,8 +126,9 @@ if (unexpected.length > 0) {
 try {
   verifyPinnedYtDlp(root, platform);
   verifyPinnedFfmpeg(root, platform);
+  verifyWhisperRuntime(root, platform);
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exit(1);
 }
-console.log(`Runtime ${process.platform} bundle allowlist dan pin yt-dlp/FFmpeg OK.`);
+console.log(`Runtime ${process.platform} bundle allowlist dan pin yt-dlp/FFmpeg/Whisper OK.`);

@@ -314,18 +314,33 @@ pub fn list_history(app: &AppHandle, before_id: Option<i64>) -> Result<HistoryPa
     if before_id.is_some_and(|id| id <= 0) {
         return Err("Cursor history tidak valid.".into());
     }
-    let conn = open_connection(app)?;
+    list_history_in(&open_connection(app)?, before_id)
+}
+
+const FIRST_HISTORY_PAGE_SQL: &str =
+    "SELECT id, title, channel, source_url, created_at, duration, language, model, backend
+    FROM history ORDER BY id DESC LIMIT ?1";
+const NEXT_HISTORY_PAGE_SQL: &str =
+    "SELECT id, title, channel, source_url, created_at, duration, language, model, backend
+    FROM history WHERE id < ?2 ORDER BY id DESC LIMIT ?1";
+
+fn list_history_in(conn: &Connection, before_id: Option<i64>) -> Result<HistoryPageResult, String> {
     let total_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))
         .map_err(|e| format!("Gagal menghitung history: {e}"))?;
+    let limit = (HISTORY_PAGE_SIZE + 1) as i64;
+    let first_parameters = [&limit as &dyn rusqlite::ToSql];
+    let next_parameters = [&limit as &dyn rusqlite::ToSql, &before_id];
+    let (sql, parameters) = if before_id.is_some() {
+        (NEXT_HISTORY_PAGE_SQL, next_parameters.as_slice())
+    } else {
+        (FIRST_HISTORY_PAGE_SQL, first_parameters.as_slice())
+    };
     let mut statement = conn
-        .prepare(
-            "SELECT id, title, channel, source_url, created_at, duration, language, model, backend
-             FROM history WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2",
-        )
+        .prepare(sql)
         .map_err(|e| format!("Gagal membaca history: {e}"))?;
     let rows = statement
-        .query_map(params![before_id, (HISTORY_PAGE_SIZE + 1) as i64], |row| {
+        .query_map(parameters, |row| {
             Ok(HistoryItem {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -457,6 +472,9 @@ pub(crate) fn resume_exclusions(
         .map_err(|e| format!("Gagal mengatur timeout history untuk resume: {e}"))?;
     let result = referenced_job_directories_before(&conn, jobs_root, Some(deadline));
     if Instant::now() >= deadline {
+        if let Err(error) = result.as_ref() {
+            eprintln!("WhisperTube: pemeriksaan resume melewati batas waktu: {error}");
+        }
         return Ok(None);
     }
     result.map(Some)
@@ -670,15 +688,35 @@ fn resolve_existing_job(root: &Path, path: &Path) -> Result<Option<PathBuf>, Job
     Ok(Some(canonical_job_dir))
 }
 
-fn is_older_than(path: &Path, age: Duration) -> bool {
-    let modified = match fs::metadata(path).and_then(|metadata| metadata.modified()) {
-        Ok(modified) => modified,
-        Err(_) => return false,
+fn orphan_is_inactive(
+    path: &Path,
+    metadata: &fs::Metadata,
+    now: SystemTime,
+) -> std::io::Result<bool> {
+    let expired = |metadata: &fs::Metadata| -> std::io::Result<bool> {
+        Ok(now
+            .duration_since(metadata.modified()?)
+            .is_ok_and(|elapsed| elapsed >= ORPHAN_JOB_GRACE))
     };
-    SystemTime::now()
-        .duration_since(modified)
-        .map(|elapsed| elapsed >= age)
-        .unwrap_or(false)
+    if !expired(metadata)? {
+        return Ok(false);
+    }
+    // In-place writes update the payload's timestamp but can leave its parent unchanged.
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name != "audio.wav"
+            && name != ".in-progress"
+            && !name.to_string_lossy().starts_with("source.")
+        {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.is_file() && !crate::durable::is_link(&metadata) && !expired(&metadata)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub fn cleanup_job_storage(app: &AppHandle) -> Result<(), String> {
@@ -709,7 +747,7 @@ pub(crate) fn cleanup_source_audio(job_dir: &Path) -> Result<(), String> {
 fn cleanup_result_signature(path: &Path) -> Result<String, String> {
     let metadata =
         fs::symlink_metadata(path).map_err(|e| format!("Gagal memeriksa hasil history: {e}"))?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+    if !metadata.is_file() || crate::durable::is_link(&metadata) {
         return Err("File history bukan file biasa.".into());
     }
     let modified = metadata
@@ -854,6 +892,7 @@ pub(crate) fn cleanup_job_storage_in(conn: &Connection, root: &Path) -> Result<(
     warnings.extend(reference_warnings);
     let entries =
         fs::read_dir(&canonical_root).map_err(|e| format!("Gagal membaca job storage: {e}"))?;
+    let now = SystemTime::now();
     for entry in entries {
         let entry = entry.map_err(|e| format!("Gagal membaca entry job storage: {e}"))?;
         let path = entry.path();
@@ -885,8 +924,14 @@ pub(crate) fn cleanup_job_storage_in(conn: &Connection, root: &Path) -> Result<(
             .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name))
             && fs::symlink_metadata(path.join(".in-progress"))
                 .is_ok_and(|marker| marker.is_file() && !crate::durable::is_link(&marker));
-        if inventory_complete && owned && is_older_than(&path, ORPHAN_JOB_GRACE) {
-            if let Err(error) = fs::remove_dir_all(&path) {
+        if inventory_complete && owned {
+            let cleanup = orphan_is_inactive(&path, &metadata, now).and_then(|inactive| {
+                if inactive {
+                    fs::remove_dir_all(&path)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = cleanup {
                 warnings.push(format!(
                     "Gagal membersihkan job storage orphan {}: {error}",
                     path.display()
@@ -1095,7 +1140,7 @@ pub fn copy_export(app: &AppHandle, source: &str, target: &str) -> Result<(), St
         return Err("Target export tidak valid.".into());
     }
     if let Ok(metadata) = fs::symlink_metadata(&target_path) {
-        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        if crate::durable::is_link(&metadata) || !metadata.is_file() {
             return Err(
                 "Target export harus berupa file biasa, bukan symbolic link atau device.".into(),
             );
@@ -1128,7 +1173,7 @@ fn write_export_atomically(input: &mut impl Read, target: &Path) -> Result<(), S
         .parent()
         .ok_or_else(|| "Folder target export tidak valid.".to_string())?;
     let permissions = match fs::symlink_metadata(target) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+        Ok(metadata) if metadata.is_file() && !crate::durable::is_link(&metadata) => {
             if metadata.permissions().readonly() {
                 return Err("Target export bersifat read-only.".into());
             }
@@ -1229,6 +1274,17 @@ fn create_export_staging(path: &Path, existing_target: Option<&Path>) -> std::io
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetVolumePathNameW(path: *const u16, root: *mut u16, root_length: u32) -> i32;
+        fn GetVolumeInformationW(
+            root: *const u16,
+            name: *mut u16,
+            name_length: u32,
+            serial: *mut u32,
+            maximum_component_length: *mut u32,
+            flags: *mut u32,
+            filesystem: *mut u16,
+            filesystem_length: u32,
+        ) -> i32;
         fn CreateFileW(
             path: *const u16,
             access: u32,
@@ -1250,10 +1306,40 @@ fn create_export_staging(path: &Path, existing_target: Option<&Path>) -> std::io
         units.push(0);
         Ok(units)
     }
+    fn volume_has_no_persistent_acls(path: &[u16]) -> bool {
+        const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
+        let mut root = vec![0; 32_768];
+        let mut flags = 0;
+        // SAFETY: path is NUL-terminated and root is writable for the stated length.
+        if unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+            return false;
+        }
+        // SAFETY: root is NUL-terminated by the successful call above. Only the
+        // filesystem flags are requested, and flags points to writable storage.
+        let success = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut flags,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        success != 0 && flags & FILE_PERSISTENT_ACLS == 0
+    }
     // Canonical paths also supply the verbatim prefix for long Windows paths.
     let target = fs::canonicalize(target)?;
     let attributes = fs::metadata(&target)?.file_attributes();
     let target = wide(&target)?;
+    if volume_has_no_persistent_acls(&target) {
+        return fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path);
+    }
     let parent = fs::canonicalize(path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "Folder staging tidak valid.")
     })?)?;
@@ -1322,13 +1408,20 @@ pub fn reveal_audio(app: &AppHandle, audio_path: &str) -> Result<(), String> {
     if path.file_name() != Some(OsStr::new("audio.wav")) {
         return Err("Path audio tidak valid.".into());
     }
+    let metadata =
+        fs::symlink_metadata(&path).map_err(|e| format!("File audio tidak ditemukan: {e}"))?;
+    if !metadata.is_file() || crate::durable::is_link(&metadata) {
+        return Err("Audio history harus berupa file biasa.".into());
+    }
     let canonical_path =
         fs::canonicalize(&path).map_err(|e| format!("File audio tidak ditemukan: {e}"))?;
     let canonical_job_dir = canonical_path
         .parent()
         .ok_or_else(|| "Folder audio tidak valid.".to_string())?;
     let canonical_jobs_root = canonical_jobs_root(&crate::paths::jobs_dir(app)?)?;
-    if canonical_job_dir.parent() != Some(canonical_jobs_root.as_path()) {
+    if canonical_job_dir.parent() != Some(canonical_jobs_root.as_path())
+        || canonical_path.file_name() != Some(OsStr::new("audio.wav"))
+    {
         return Err("File audio berada di luar storage job WhisperTube.".into());
     }
     app.opener()
@@ -1356,6 +1449,39 @@ mod tests {
     #[test]
     fn bundled_sqlite_meets_the_wal_security_floor() {
         assert!(rusqlite::version_number() >= 3_054_000);
+    }
+
+    #[test]
+    fn history_cursor_seeks_by_primary_key_and_skips_newer_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_schema(&conn).unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 240)
+             INSERT INTO history (id, title, channel, source_url, created_at, duration, language,
+                                  model, backend, result_path)
+             SELECT id, 'title', '', '', '', 0, '', '', '', '' FROM ids;",
+        )
+        .unwrap();
+        let first = super::list_history_in(&conn, None).unwrap();
+        assert_eq!(first.items[0].id, 240);
+        assert!(first.has_more);
+        let cursor = first.items.last().unwrap().id;
+        conn.execute("DELETE FROM history WHERE id = ?1", [cursor - 1])
+            .unwrap();
+        let next = super::list_history_in(&conn, Some(cursor)).unwrap();
+        assert_eq!(next.items[0].id, cursor - 2);
+        assert_eq!(next.total_count, 239);
+        let plan: String = conn
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {}", super::NEXT_HISTORY_PAGE_SQL),
+                [101, cursor],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("SEARCH history USING INTEGER PRIMARY KEY"),
+            "{plan}"
+        );
     }
 
     #[test]
@@ -1783,6 +1909,16 @@ mod tests {
     }
 
     fn expire_job(path: &std::path::Path) {
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                expire_mtime(&entry.path());
+            }
+        }
+        expire_mtime(path);
+    }
+
+    fn expire_mtime(path: &std::path::Path) {
         let mut options = fs::OpenOptions::new();
         options.read(true).write(true);
         #[cfg(windows)]
@@ -1799,6 +1935,27 @@ mod tests {
                 std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600),
             ))
             .unwrap();
+    }
+
+    #[test]
+    fn old_orphan_with_recent_partial_download_survives_startup_cleanup() {
+        let fixture = Fixture::new();
+        let conn = fixture.open();
+        let orphan = fixture.root.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&orphan).unwrap();
+        fs::write(orphan.join(".in-progress"), b"job marker").unwrap();
+        let partial = orphan.join("source.webm.part");
+        fs::write(&partial, b"initial bytes").unwrap();
+        expire_job(&orphan);
+        fs::write(&partial, b"recent bytes").unwrap();
+        // Set this explicitly so the fixture represents an old parent on every filesystem.
+        expire_mtime(&orphan);
+        cleanup_job_storage_in(&conn, &fixture.root).unwrap();
+        assert_eq!(fs::read(&partial).unwrap(), b"recent bytes");
+
+        expire_job(&orphan);
+        cleanup_job_storage_in(&conn, &fixture.root).unwrap();
+        assert!(!orphan.exists());
     }
 
     #[test]

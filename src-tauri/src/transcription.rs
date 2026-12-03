@@ -22,7 +22,7 @@ use crate::{
     paths::{is_regular_file, jobs_dir, model_path, tool_path},
     process, resources,
     sources::{
-        local::local_path_cancelable, source_js_runtime_args, validate_media_duration,
+        local::verified_local_input, source_js_runtime_args, validate_media_duration,
         validate_media_url, SOURCE_RUNTIME_ERROR_PREFIX,
     },
     system::{
@@ -38,6 +38,7 @@ use crate::{
 #[derive(Clone, Copy)]
 struct JobContext<'a> {
     app: &'a AppHandle,
+    operation_id: Option<&'a str>,
     usage: &'a UsageMonitor,
     active_pid: &'a Arc<Mutex<Option<u32>>>,
     cancelled: &'a Arc<AtomicBool>,
@@ -66,11 +67,23 @@ struct WhisperConfig<'a> {
 }
 
 impl JobContext<'_> {
+    fn emit_media_progress(&self, update: ProgressUpdate<'_>, last: &mut Option<Instant>) {
+        let now = Instant::now();
+        if last.is_some_and(|previous| {
+            now.duration_since(previous) < std::time::Duration::from_millis(100)
+        }) {
+            return;
+        }
+        *last = Some(now);
+        self.emit(update);
+    }
+
     fn emit(&self, update: ProgressUpdate<'_>) {
         let usage_snapshot = self.usage.snapshot();
         let _ = self.app.emit(
             "job-progress",
             ProgressPayload {
+                operation_id: self.operation_id.map(str::to_owned),
                 stage: update.stage.to_string(),
                 message_code: update.message_code.into(),
                 percent: if update.stage == "transcribing" {
@@ -154,6 +167,18 @@ impl JobDirectoryGuard {
         if !fs::symlink_metadata(&marker).is_ok_and(|metadata| metadata.is_file()) {
             return Err("Cache audio tidak memiliki marker job yang valid.".into());
         }
+        // The resume selection excludes directories referenced by History or
+        // pending deletion. Their published exports are never reclaimed here.
+        // These files can be rebuilt from checkpoints after a failed commit.
+        for name in [
+            "transcript.txt",
+            "transcript.srt",
+            "transcript.vtt",
+            "result.json",
+        ] {
+            remove_file_if_present(&path.join(name), "keluaran finalisasi yang belum tercatat")?;
+        }
+        history::cleanup_export_staging(&path)?;
         Ok(Self {
             path,
             marker,
@@ -764,18 +789,62 @@ impl From<MediaCommandError> for String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MediaAdvance {
+    Bytes(u64),
+    Position(f64),
+}
+
+struct MediaWatchdog {
+    last_advance: Instant,
+    bytes: u64,
+    position: f64,
+}
+
+impl MediaWatchdog {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_advance: now,
+            bytes: 0,
+            position: 0.0,
+        }
+    }
+
+    fn observe(&mut self, now: Instant, advance: MediaAdvance) {
+        match advance {
+            MediaAdvance::Bytes(bytes) => {
+                // yt-dlp can restart the transfer in the same process when the
+                // server ignores Range. The reset itself is not progress.
+                let previous = std::mem::replace(&mut self.bytes, bytes);
+                if bytes <= previous {
+                    return;
+                }
+            }
+            MediaAdvance::Position(value) if value.is_finite() && value > self.position => {
+                self.position = value;
+            }
+            _ => return,
+        }
+        self.last_advance = now;
+    }
+
+    fn stalled(&self, now: Instant, timeout: std::time::Duration) -> bool {
+        now.duration_since(self.last_advance) >= timeout
+    }
+}
+
 fn run_media_command(
     context: &JobContext,
     command: &mut Command,
     primary: process::OutputStream,
     inactivity_timeout: std::time::Duration,
     timeout: Option<std::time::Duration>,
-    mut on_line: impl FnMut(&str) -> Result<(), String>,
+    mut on_line: impl FnMut(&str) -> Result<Option<MediaAdvance>, String>,
 ) -> Result<(ExitStatus, String), MediaCommandError> {
     let mut lines = process::OutputLines::default();
     let mut stderr = Vec::with_capacity(MAX_CAPTURED_STDERR_BYTES);
     let mut truncated = false;
-    let mut last_activity = Instant::now();
+    let mut watchdog = MediaWatchdog::new(Instant::now());
     let mut stalled = false;
     let mut last_quota_check = Instant::now();
     let mut monitor = None;
@@ -800,8 +869,12 @@ fn run_media_command(
                         truncated |= retained < bytes.len();
                     }
                     if stream == primary {
-                        last_activity = Instant::now();
-                        lines.push(bytes, |line| on_line(&line))?;
+                        lines.push(bytes, |line| {
+                            if let Some(advance) = on_line(&line)? {
+                                watchdog.observe(Instant::now(), advance);
+                            }
+                            Ok(())
+                        })?;
                     }
                 }
                 process::OutputEvent::Tick => {
@@ -812,7 +885,7 @@ fn run_media_command(
                     if let Some(error) = context.usage.memory_pressure() {
                         return Err(error);
                     }
-                    if last_activity.elapsed() >= inactivity_timeout {
+                    if watchdog.stalled(Instant::now(), inactivity_timeout) {
                         stalled = true;
                         return Err(format!(
                             "Process tidak menghasilkan progress selama {} detik dan dihentikan.",
@@ -836,7 +909,7 @@ fn run_media_command(
         }
     })?;
     if let Some(line) = lines.finish() {
-        on_line(&line)?;
+        let _ = on_line(&line)?;
     }
     let mut stderr = String::from_utf8_lossy(&stderr).into_owned();
     if truncated {
@@ -936,8 +1009,21 @@ fn run_download(
     job_dir: &Path,
 ) -> Result<(PathBuf, bool), String> {
     let yt_dlp = tool_path(context.app, "yt-dlp")?;
-    let probe_eligible = crate::sources::supports_duration_probe(&request.url);
-    let youtube = crate::sources::is_youtube_url(&request.url);
+    let cookie_jar = CookieJar::prepare(
+        context.app,
+        request.cookies_path.as_deref(),
+        context.cancelled,
+    )
+    .map_err(|error| {
+        if request.cookies_path.is_some() && !crate::io_cancel::is_cancellation_error(&error) {
+            format!("media_source_cookie_file:{error}")
+        } else {
+            error
+        }
+    })?;
+    let url = crate::sources::resolve_media_url(&request.url, &cookie_jar, context.cancelled)?;
+    let probe_eligible = crate::sources::supports_duration_probe(&url);
+    let youtube = crate::sources::is_youtube_url(&url);
     let mut youtube_metadata_seen = false;
     let mut downloaded_file: Option<String> = None;
     let mut known_download_total = None;
@@ -960,21 +1046,10 @@ fn run_download(
     let transfer_limit = transfer_budget.to_string();
     let mut command = Command::new(yt_dlp);
     process::hide_console(&mut command);
-    let cookie_jar = CookieJar::prepare(
-        context.app,
-        request.cookies_path.as_deref(),
-        context.cancelled,
-    )
-    .map_err(|error| {
-        if request.cookies_path.is_some() && !crate::io_cancel::is_cancellation_error(&error) {
-            format!("media_source_cookie_file:{error}")
-        } else {
-            error
-        }
-    })?;
     command
-        .args(["--ignore-config", "--continue", "--part", "--no-playlist", "--match-filter"])
-        .arg(crate::sources::download_media_filter(&request.url))
+        .args(crate::sources::YT_DLP_EXTRACTOR_ARGS)
+        .args(["--continue", "--part", "--no-playlist", "--match-filter"])
+        .arg(crate::sources::download_media_filter(&url))
         .args([
             "--max-filesize",
             &transfer_limit,
@@ -985,29 +1060,28 @@ fn run_download(
             "--print",
             DOWNLOADED_FILE_TEMPLATE,
             "--progress-template",
-            "download:WT_PROGRESS=%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
+            "download:WT_PROGRESS=%(progress._percent|NA)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
             "-f",
             "bestaudio/best",
             "-o",
         ])
         .arg(&template)
-        .args(source_js_runtime_args(&request.url, context.active_pid, context.cancelled)?)
+        .args(source_js_runtime_args(&url, context.active_pid, context.cancelled)?)
         .args(cookie_jar.args())
         .args(if youtube {
             vec!["--abort-on-unavailable-fragments", "--no-simulate", "--print", YOUTUBE_DOWNLOAD_METADATA_TEMPLATE]
         } else if probe_eligible {
             vec!["--no-simulate", "--print", "before_dl:WT_SOURCE_DURATION=%(duration|NA)s"]
         } else { vec![] })
-        .arg(&request.url)
+        .arg(&url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
 
-    let progress_re =
-        Regex::new(r"WT_PROGRESS=\s*([0-9.]+)%\|([0-9]+|NA)\|([0-9]+|NA)\|([0-9]+|NA)\|([^\s|]+)")
-            .unwrap();
     let mut last_disk_check = Instant::now() - DISK_CHECK_INTERVAL;
     let mut reported_downloaded_bytes = None;
+    let mut displayed_percent = 0.0;
+    let mut last_progress_event = None;
     let transfer = run_media_command(
         context,
         &mut command,
@@ -1015,6 +1089,7 @@ fn run_download(
         PROCESS_INACTIVITY_TIMEOUT,
         None,
         |line| {
+            let mut advance = None;
             if let Some(raw) = line.strip_prefix(DOWNLOADED_FILE_MARKER) {
                 let path = serde_json::from_str::<String>(raw)
                     .map_err(|e| format!("Path hasil download tidak valid: {e}"))?;
@@ -1024,7 +1099,7 @@ fn run_download(
             }
             if youtube {
                 if let Some(raw) = line.strip_prefix("WT_YOUTUBE_METADATA=") {
-                    validate_youtube_download_metadata(raw, &request.url, request.duration)?;
+                    validate_youtube_download_metadata(raw, &url, request.duration)?;
                     youtube_metadata_seen = true;
                 }
             }
@@ -1033,12 +1108,10 @@ fn run_download(
                     needs_duration_probe = download_needs_duration_probe(value, request.duration)?;
                 }
             }
-            if let Some(caps) = progress_re.captures(line) {
-                let downloaded_bytes = caps.get(2).and_then(|value| value.as_str().parse().ok());
+            if let Some(progress) = parse_download_progress(line) {
+                let downloaded_bytes = progress.downloaded_bytes;
                 reported_downloaded_bytes = downloaded_bytes.or(reported_downloaded_bytes);
-                let exact_total = caps
-                    .get(3)
-                    .and_then(|value| value.as_str().parse::<u64>().ok());
+                let exact_total = progress.exact_total;
                 if [downloaded_bytes, exact_total]
                     .into_iter()
                     .flatten()
@@ -1047,25 +1120,26 @@ fn run_download(
                     return Err("storage_quota_exceeded:Download melebihi kapasitas yang tersedia untuk job.".into());
                 }
                 known_download_total = exact_total.or(known_download_total);
-                let total_bytes = exact_total
-                    .or_else(|| caps.get(4).and_then(|value| value.as_str().parse().ok()));
                 // yt-dlp subtracts the resume offset when calculating speed.
                 // downloaded_bytes includes cached bytes and cannot be used
                 // as the numerator of this invocation's transfer rate.
-                let network_bytes_per_second =
-                    caps.get(5).and_then(|value| download_speed(value.as_str()));
-                if let Ok(percent) = caps[1].parse::<f64>() {
-                    context.emit(ProgressUpdate {
+                advance = downloaded_bytes
+                    .map(MediaAdvance::Bytes)
+                    .or_else(|| progress.percent.map(MediaAdvance::Position));
+                displayed_percent = progress.percent.unwrap_or(displayed_percent);
+                context.emit_media_progress(
+                    ProgressUpdate {
                         stage: "downloading",
                         message_code: "downloading_audio",
-                        percent,
-                        message: "Mengunduh best available audio dari YouTube…".into(),
+                        percent: displayed_percent,
+                        message: "Mengunduh audio sumber…".into(),
                         backend: None,
                         downloaded_bytes,
-                        total_bytes,
-                        network_bytes_per_second,
-                    });
-                }
+                        total_bytes: exact_total.or(progress.estimated_total),
+                        network_bytes_per_second: progress.bytes_per_second,
+                    },
+                    &mut last_progress_event,
+                );
             }
             if last_disk_check.elapsed() >= DISK_CHECK_INTERVAL {
                 let written = reported_downloaded_bytes.unwrap_or(existing_bytes);
@@ -1082,7 +1156,7 @@ fn run_download(
                 )?;
                 last_disk_check = Instant::now();
             }
-            Ok(())
+            Ok(advance)
         },
     );
     let (status, stderr) =
@@ -1101,6 +1175,31 @@ fn run_download(
             .ok_or("yt-dlp selesai tanpa melaporkan file audio sumber.")?,
     )?;
     Ok((source, needs_duration_probe))
+}
+
+struct DownloadProgress {
+    percent: Option<f64>,
+    downloaded_bytes: Option<u64>,
+    exact_total: Option<u64>,
+    estimated_total: Option<u64>,
+    bytes_per_second: Option<u64>,
+}
+
+fn parse_download_progress(line: &str) -> Option<DownloadProgress> {
+    let mut fields = line.strip_prefix("WT_PROGRESS=")?.split('|');
+    let progress = DownloadProgress {
+        percent: fields
+            .next()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| (0.0..=100.0).contains(value)),
+        downloaded_bytes: fields.next()?.parse().ok(),
+        exact_total: fields.next()?.parse().ok(),
+        estimated_total: fields.next()?.parse().ok(),
+        bytes_per_second: download_speed(fields.next()?),
+    };
+    fields.next().is_none().then_some(progress)
 }
 
 fn download_speed(raw: &str) -> Option<u64> {
@@ -1171,6 +1270,7 @@ fn run_ffmpeg(
             ffmpeg_command(&ffmpeg, input, output, duration)
         };
         let mut last_disk_check = Instant::now() - DISK_CHECK_INTERVAL;
+        let mut last_progress_event = None;
         let conversion = run_media_command(
             context,
             &mut command,
@@ -1178,15 +1278,19 @@ fn run_ffmpeg(
             PROCESS_INACTIVITY_TIMEOUT,
             None,
             |line| {
-                if let Some(raw) = line.strip_prefix("out_time_us=") {
-                    if let Ok(microseconds) = raw.parse::<f64>() {
-                        let seconds = microseconds / 1_000_000.0;
-                        let percent = if duration > 0.0 {
-                            seconds / duration * 100.0
-                        } else {
-                            0.0
-                        };
-                        context.emit(ProgressUpdate {
+                let position = line
+                    .strip_prefix("out_time_us=")
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                    .map(|value| value as f64);
+                if let Some(microseconds) = position {
+                    let seconds = microseconds / 1_000_000.0;
+                    let percent = if duration > 0.0 {
+                        seconds / duration * 100.0
+                    } else {
+                        0.0
+                    };
+                    context.emit_media_progress(
+                        ProgressUpdate {
                             stage: "converting",
                             message_code: "converting_audio",
                             percent,
@@ -1195,8 +1299,9 @@ fn run_ffmpeg(
                             downloaded_bytes: None,
                             total_bytes: None,
                             network_bytes_per_second: None,
-                        });
-                    }
+                        },
+                        &mut last_progress_event,
+                    );
                 }
                 if last_disk_check.elapsed() >= DISK_CHECK_INTERVAL {
                     let output_dir = output.parent().unwrap_or_else(|| Path::new("."));
@@ -1216,7 +1321,7 @@ fn run_ffmpeg(
                     )?;
                     last_disk_check = Instant::now();
                 }
-                Ok(())
+                Ok(position.map(MediaAdvance::Position))
             },
         );
         let (status, stderr) = verify_external_growth(context, conversion, || {
@@ -1340,7 +1445,7 @@ fn run_engine_probe(
             process::OutputStream::Stderr,
             CAPABILITY_PROBE_TIMEOUT,
             Some(CAPABILITY_PROBE_TIMEOUT),
-            |_| Ok(()),
+            |_| Ok(None),
         )?;
         if !status.success() {
             return Err(process_failed(
@@ -1729,16 +1834,18 @@ fn choose_backend(
             }
         }
         "auto" => {
-            let mut cuda_devices =
-                crate::system::cuda_devices_by_preference(Some(context.cancelled));
+            let (mut cuda_devices, driver) =
+                if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+                    crate::system::cuda_inventory(Some(context.cancelled))
+                } else {
+                    (Vec::new(), None)
+                };
             cuda_devices.retain(|device| !rejected.contains(&("cuda".into(), device.device_index)));
             let nvidia = !cuda_devices.is_empty();
             let mut candidates = Vec::new();
             if cfg!(all(target_os = "windows", target_arch = "x86_64"))
                 && nvidia
-                && detect_nvidia_driver_version(Some(context.cancelled))
-                    .as_deref()
-                    .is_some_and(cuda_driver_is_compatible)
+                && driver.as_deref().is_some_and(cuda_driver_is_compatible)
             {
                 candidates.push("cuda");
             }
@@ -2077,6 +2184,7 @@ fn run_whisper_attempt(
         }
     }
     let progress_re = Regex::new(r"progress\s*=\s*([0-9]+)%").unwrap();
+    let mut last_progress_event = None;
     let inference = run_media_command(
         context,
         &mut command,
@@ -2086,22 +2194,26 @@ fn run_whisper_attempt(
         |line| {
             if let Some(caps) = progress_re.captures(line) {
                 if let Ok(percent) = caps[1].parse::<f64>() {
-                    context.emit(ProgressUpdate {
-                        stage: "transcribing",
-                        message_code: "whisper_via",
-                        percent,
-                        message: format!(
-                            "Whisper sedang bekerja via {}…",
-                            resolved_backend.to_uppercase()
-                        ),
-                        backend: Some(resolved_backend),
-                        downloaded_bytes: None,
-                        total_bytes: None,
-                        network_bytes_per_second: None,
-                    });
+                    context.emit_media_progress(
+                        ProgressUpdate {
+                            stage: "transcribing",
+                            message_code: "whisper_via",
+                            percent,
+                            message: format!(
+                                "Whisper sedang bekerja via {}…",
+                                resolved_backend.to_uppercase()
+                            ),
+                            backend: Some(resolved_backend),
+                            downloaded_bytes: None,
+                            total_bytes: None,
+                            network_bytes_per_second: None,
+                        },
+                        &mut last_progress_event,
+                    );
+                    return Ok(Some(MediaAdvance::Position(percent)));
                 }
             }
-            Ok(())
+            Ok(None)
         },
     );
     let (status, stderr) = verify_external_growth(context, inference, || {
@@ -2159,26 +2271,21 @@ fn run_qwen(
     let mut gpu = None;
     let mut cuda_engine = None;
     let qwen_backends = crate::qwen::supported_backends();
-    if qwen_backends.contains(&"cuda")
-        && matches!(config.backend, "cuda" | "auto")
-        && detect_nvidia_driver_version(Some(context.cancelled))
-            .as_deref()
-            .is_some_and(cuda_driver_is_compatible)
-    {
+    if qwen_backends.contains(&"cuda") && matches!(config.backend, "cuda" | "auto") {
+        let (mut candidates, driver) = crate::system::cuda_inventory(Some(context.cancelled));
+        if !driver.as_deref().is_some_and(cuda_driver_is_compatible) {
+            candidates.clear();
+        }
         let index = if config.backend == "cuda" {
             requested_device_index(config.compute_device_id, "cuda")?
         } else {
             None
         };
-        let candidates = match index {
-            Some(index) => detect_nvidia_device(index, Some(context.cancelled))
-                .into_iter()
-                .collect(),
-            None if config.backend == "auto" => {
-                crate::system::cuda_devices_by_preference(Some(context.cancelled))
-            }
-            None => detect_nvidia(Some(context.cancelled)).into_iter().collect(),
-        };
+        if let Some(index) = index {
+            candidates.retain(|device| device.device_index == Some(index));
+        } else if config.backend != "auto" {
+            candidates.truncate(1);
+        }
         if let Some(candidate) = crate::qwen::select_cuda_candidate(
             config.backend,
             &candidates,
@@ -2255,6 +2362,7 @@ fn run_qwen(
     context
         .usage
         .set_target(backend, gpu.as_ref().and_then(|gpu| gpu.device_index));
+    let mut last_progress_event = None;
     let inference = run_media_command(
         context,
         &mut command,
@@ -2266,18 +2374,22 @@ fn run_qwen(
                 .strip_prefix("QWEN_PROGRESS ")
                 .and_then(|s| s.parse::<f64>().ok())
             {
-                context.emit(ProgressUpdate {
-                    stage: "transcribing",
-                    message_code: "checkpoint_progress",
-                    percent,
-                    message: format!("Qwen sedang bekerja via {}…", backend.to_uppercase()),
-                    backend: Some(backend),
-                    downloaded_bytes: None,
-                    total_bytes: None,
-                    network_bytes_per_second: None,
-                });
+                context.emit_media_progress(
+                    ProgressUpdate {
+                        stage: "transcribing",
+                        message_code: "checkpoint_progress",
+                        percent,
+                        message: format!("Qwen sedang bekerja via {}…", backend.to_uppercase()),
+                        backend: Some(backend),
+                        downloaded_bytes: None,
+                        total_bytes: None,
+                        network_bytes_per_second: None,
+                    },
+                    &mut last_progress_event,
+                );
+                return Ok(Some(MediaAdvance::Position(percent)));
             }
-            Ok(())
+            Ok(None)
         },
     );
     let (status, stderr) = verify_external_growth(context, inference, || {
@@ -2407,11 +2519,12 @@ pub fn pipeline(
     capability_probe: Arc<Mutex<HashSet<String>>>,
     mut request: TranscriptRequest,
     reservation: &mut crate::state::JobGuard,
+    operation_id: Option<&str>,
 ) -> Result<TranscriptResult, String> {
     if cancelled.load(Ordering::SeqCst) {
         return Err("Job dibatalkan.".into());
     }
-    let local_audio = local_path_cancelable(&request.url, &cancelled)?;
+    let local_audio = verified_local_input(&request.url, &cancelled, true)?;
     if local_audio.is_none() {
         request.url = validate_media_url(&request.url)?;
     }
@@ -2492,6 +2605,7 @@ pub fn pipeline(
     let usage_monitor = UsageMonitor::start();
     let context = JobContext {
         app: &app,
+        operation_id,
         usage: &usage_monitor,
         active_pid: &active_pid,
         cancelled: &cancelled,
@@ -2529,8 +2643,8 @@ pub fn pipeline(
             });
         }
         let allow_recovery = local_audio.is_some();
-        let (source, needs_duration_probe) = match local_audio {
-            Some(path) => (path, false),
+        let (source, needs_duration_probe) = match local_audio.as_ref() {
+            Some(input) => (input.decode_path().to_path_buf(), false),
             None => run_download(&context, &request, &job_dir)?,
         };
         if context.is_cancelled() {
@@ -2563,7 +2677,9 @@ pub fn pipeline(
         });
         let audio_recovered =
             run_ffmpeg(&context, &source, &wav, request.duration, allow_recovery)?;
-        local_path_cancelable(&request.url, &cancelled)?;
+        if let Some(input) = local_audio.as_ref() {
+            input.verify_after_decode(&request.url, &cancelled)?;
+        }
         validate_audio_wav(&wav, request.duration)?;
         if context.is_cancelled() {
             return Err("Job dibatalkan.".into());
@@ -2594,6 +2710,7 @@ pub fn pipeline(
         }
         migrated_job
     };
+    drop(local_audio);
     let mut migrated_cache = None;
     if let Some((legacy_job, cache)) = migrated_job {
         // The legacy job is durable under the new URL before discarding
@@ -3162,6 +3279,68 @@ mod tests {
             .contains("berubah"));
     }
     #[test]
+    fn media_watchdog_requires_forward_progress_even_when_logs_continue() {
+        use super::{MediaAdvance, MediaWatchdog};
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let timeout = Duration::from_secs(5);
+        let mut watchdog = MediaWatchdog::new(start);
+        watchdog.observe(start + Duration::from_secs(2), MediaAdvance::Bytes(100));
+        watchdog.observe(start + Duration::from_secs(3), MediaAdvance::Bytes(100));
+        watchdog.observe(start + Duration::from_secs(4), MediaAdvance::Bytes(50));
+        watchdog.observe(
+            start + Duration::from_secs(5),
+            MediaAdvance::Position(f64::NAN),
+        );
+        assert!(!watchdog.stalled(start + Duration::from_secs(6), timeout));
+        assert!(watchdog.stalled(start + Duration::from_secs(7), timeout));
+        watchdog.observe(start + Duration::from_secs(7), MediaAdvance::Bytes(200));
+        assert!(!watchdog.stalled(start + Duration::from_secs(8), timeout));
+
+        let mut inference = MediaWatchdog::new(start);
+        inference.observe(start + Duration::from_secs(2), MediaAdvance::Position(1.0));
+        inference.observe(start + Duration::from_secs(6), MediaAdvance::Position(1.0));
+        assert!(inference.stalled(start + Duration::from_secs(7), timeout));
+    }
+
+    #[test]
+    fn download_watchdog_recognizes_growth_after_yt_dlp_restarts() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let timeout = Duration::from_secs(5);
+        let mut watchdog = super::MediaWatchdog::new(start);
+        for (seconds, downloaded_bytes) in [(1, 523_264), (3, 1_024), (5, 16_384), (8, 32_768)] {
+            let now = start + Duration::from_secs(seconds);
+            assert!(!watchdog.stalled(now, timeout));
+            let line = format!("WT_PROGRESS=NA|{downloaded_bytes}|1048576|NA|NA");
+            let progress = super::parse_download_progress(&line).unwrap();
+            watchdog.observe(
+                now,
+                super::MediaAdvance::Bytes(progress.downloaded_bytes.unwrap()),
+            );
+        }
+        let deadline = start + Duration::from_secs(13);
+        watchdog.observe(deadline, super::MediaAdvance::Bytes(32_768));
+        assert!(watchdog.stalled(deadline, timeout));
+    }
+
+    #[test]
+    fn download_progress_keeps_transfer_bytes_when_percent_is_unknown() {
+        let progress = super::parse_download_progress("WT_PROGRESS=NA|2048|NA|4096|1024").unwrap();
+        assert_eq!(progress.percent, None);
+        assert_eq!(progress.downloaded_bytes, Some(2048));
+        assert_eq!(progress.exact_total, None);
+        assert_eq!(progress.estimated_total, Some(4096));
+        assert_eq!(progress.bytes_per_second, Some(1024));
+        let progress = super::parse_download_progress("WT_PROGRESS=30.25|2048|4096|NA|NA").unwrap();
+        assert_eq!(progress.percent, Some(30.25));
+        assert_eq!(progress.exact_total, Some(4096));
+        assert!(super::parse_download_progress("other progress log").is_none());
+    }
+
+    #[test]
     fn download_speed_uses_the_upstream_transfer_rate_not_cached_bytes() {
         assert_eq!(super::download_speed("1048576.5"), Some(1_048_576));
         assert_eq!(super::download_speed("1.048576e6"), Some(1_048_576));
@@ -3316,9 +3495,10 @@ mod tests {
             // Check actual PCM content: selecting the default second track
             // would produce silence instead of the inspected first-track tone.
             let wav = fs::read(&output).unwrap();
-            let audible_samples = wav[wav.len() - 16_000..]
-                .chunks_exact(2)
-                .filter(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() > 1000)
+            let (samples, _) = wav[wav.len() - 16_000..].as_chunks::<2>();
+            let audible_samples = samples
+                .iter()
+                .filter(|&&sample| i16::from_le_bytes(sample).unsigned_abs() > 1000)
                 .count();
             assert!(
                 audible_samples > 1000,
@@ -4008,6 +4188,41 @@ mod tests {
         fs::write(job.join("audio.wav"), b"truncated WAV").unwrap();
         assert_eq!(stage(&matching_request.url, &HashSet::new()), None);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retry_reclaims_only_uncommitted_exports_before_reserving_new_output() {
+        let root = tempfile::tempdir().unwrap();
+        let job = root.path().join("job");
+        fs::create_dir(&job).unwrap();
+        fs::write(job.join(".in-progress"), b"").unwrap();
+        fs::write(job.join("audio.wav"), [0; 12]).unwrap();
+        fs::create_dir(job.join(".checkpoints")).unwrap();
+        fs::write(job.join(".checkpoints/0000.json"), [1; 10]).unwrap();
+        for name in [
+            "transcript.txt",
+            "transcript.srt",
+            "transcript.vtt",
+            "result.json",
+        ] {
+            fs::write(job.join(name), [2; 6]).unwrap();
+        }
+        let staging = job.join(format!("transcript.{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&staging, [3; 5]).unwrap();
+        let budget = crate::history::JobStorageBudget::new(root.path(), &job, 60).unwrap();
+        assert!(budget.check_growth(24).is_err());
+        let resumed = super::JobDirectoryGuard::resume(job.clone()).unwrap();
+        assert!(budget.check_growth(24).is_ok());
+        assert!(!staging.exists());
+        assert!(!job.join("result.json").exists());
+        assert!(!job.join("transcript.txt").exists());
+        assert_eq!(fs::read(job.join("audio.wav")).unwrap(), [0; 12]);
+        assert_eq!(
+            fs::read(job.join(".checkpoints/0000.json")).unwrap(),
+            [1; 10]
+        );
+        drop(resumed);
+        assert!(job.join(".in-progress").exists());
     }
 
     #[test]

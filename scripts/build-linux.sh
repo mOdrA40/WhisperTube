@@ -19,7 +19,9 @@ for required in "$RUNTIME/ffmpeg" "$RUNTIME/yt-dlp" "$RUNTIME/cpu/whisper-cli"; 
   fi
 done
 
-npm ci
+if [[ "${WHISPERTUBE_REUSE_PREPARED_NODE_MODULES:-}" != '1' ]]; then
+  npm ci
+fi
 # GitHub-hosted/container runners may not expose FUSE. Force AppImage tooling
 # to extract and execute in place so linuxdeploy does not depend on a FUSE mount.
 export APPIMAGE_EXTRACT_AND_RUN=1

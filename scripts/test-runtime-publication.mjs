@@ -47,7 +47,7 @@ else
   [[ "${failure}" != none ]]
   [[ "$(cat staged/engine)" == new ]]
   if [[ "${failure}" == restore ]]; then
-    [[ "$(cat current.backup.*/engine)" == old ]]
+    [[ "$(cat current.backup.*/previous/engine)" == old ]]
   else
     [[ "$(cat current/engine)" == old ]]
   fi

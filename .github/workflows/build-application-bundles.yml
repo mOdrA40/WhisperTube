@@ -15,8 +15,26 @@ permissions:
   contents: read
 
 jobs:
+  validate-release:
+    name: Validate release version
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout source for tag validation
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check tag against application manifests
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == refs/tags/v* ]]; then
+            bash scripts/validate-application-version.sh
+          fi
+
   build-unix:
     name: ${{ matrix.package }}
+    needs: validate-release
     runs-on: ${{ matrix.os }}
     env:
       TAURI_CREATE_UPDATER_ARTIFACTS: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
@@ -127,6 +145,7 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           BUILD_SCRIPT: ${{ matrix.build_script }}
+          WHISPERTUBE_REUSE_PREPARED_NODE_MODULES: '1'
         run: |
           set -euo pipefail
           chmod +x "scripts/$BUILD_SCRIPT"
@@ -164,6 +183,39 @@ jobs:
       - name: Verify AppImage replacement and recovery
         if: runner.os == 'Linux'
         run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib 'app_update::tests::appimage_'
+
+      - name: Verify macOS updater installer path
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib 'app_update::macos::tests::'
+          bundle="src-tauri/target/release/bundle/macos/WhisperTube.app"
+          test -x "$bundle/Contents/MacOS/whispertube"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Contents/Info.plist")" = whispertube
+          if [[ "$TAURI_CREATE_UPDATER_ARTIFACTS" == true ]]; then
+            tar -xOzf "$bundle.tar.gz" -- 'WhisperTube.app/Contents/MacOS/whispertube' |
+              cmp - "$bundle/Contents/MacOS/whispertube"
+          fi
+
+      - name: Verify Debian updater installer boundary
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib 'app_update::debian::tests::'
+          shopt -s nullglob
+          packages=(src-tauri/target/release/bundle/deb/*.deb)
+          if (( ${#packages[@]} != 1 )); then
+            echo "Expected exactly one Debian package for the trusted updater check." >&2
+            exit 1
+          fi
+          test "$(dpkg-deb --field "${packages[0]}" Package)" = whisper-tube
+          dpkg-deb --fsys-tarfile "${packages[0]}" | tar --numeric-owner -tvf - | awk '
+            $NF ~ /^(\.\/)?usr\/bin\/whispertube$/ && $2 == "0/0" && substr($1,1,1) == "-" &&
+                substr($1,4,1) == "x" && substr($1,6,1) != "w" && substr($1,9,1) != "w" { found = 1 }
+            END { exit !found }
+          '
 
       - name: Verify native decoding, track selection, and MP3 recovery
         run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib transcription::tests::native_ -- --ignored
@@ -242,6 +294,7 @@ jobs:
 
   build-windows:
     name: whispertube-windows-x64
+    needs: validate-release
     runs-on: windows-2025
     env:
       TAURI_CREATE_UPDATER_ARTIFACTS: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
@@ -264,6 +317,9 @@ jobs:
       - name: Verify isolated NSIS data cleanup
         shell: pwsh
         run: npm run test:uninstall-cleanup
+
+      - name: Verify Windows process lifecycle
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib 'process::'
 
       - name: Verify native decoding, track selection, and MP3 recovery
         run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib transcription::tests::native_ -- --ignored
@@ -377,14 +433,6 @@ jobs:
           }
 
           version="${RELEASE_TAG#v}"
-          package_version="$(jq -r '.version' package.json)"
-          tauri_version="$(jq -r '.version' src-tauri/tauri.conf.json)"
-          cargo_version="$(sed -n '/^\[package\]/,/^\[/p' src-tauri/Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -n 1)"
-
-          if [[ "$package_version" != "$version" || "$tauri_version" != "$version" || "$cargo_version" != "$version" ]]; then
-            echo "Versi release tidak konsisten: tag=$version package.json=$package_version tauri.conf.json=$tauri_version Cargo.toml=$cargo_version" >&2
-            exit 1
-          fi
 
           windows_asset="$(find_asset '*.exe')"
           mac_x64_asset="$(find_asset '*-x64.app.tar.gz')"

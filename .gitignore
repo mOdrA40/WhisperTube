@@ -24,6 +24,19 @@ src-tauri/runtime/macos/*
 src-tauri/runtime/linux/*
 !src-tauri/runtime/**/.gitkeep
 
+# Files and directories created during runtime setup and rollback.
+src-tauri/runtime/linux.activation-guard
+src-tauri/runtime/linux.staging.*/
+src-tauri/runtime/linux.backup.*/
+src-tauri/runtime/linux.legacy-staging.*/
+src-tauri/runtime/macos.activation-guard
+src-tauri/runtime/macos.staging.*/
+src-tauri/runtime/macos.backup.*/
+src-tauri/runtime/macos.legacy-staging.*/
+src-tauri/runtime/.windows-activation-guard
+src-tauri/runtime/.windows-staging-*/
+src-tauri/runtime/.windows-backup-*/
+
 # Developer-only runtime downloads are kept outside the bundled runtime tree.
 # Ignore binaries while retaining directory placeholders.
 src-tauri/runtime-dev/**

@@ -141,14 +141,15 @@ export function listModels(qwenRuntime?: boolean) {
   return invoke<ModelInfo[]>("list_models", { qwenRuntime });
 }
 
-export function listHistory(beforeId: number | null = null) {
-  return invoke<HistoryPageResult>("list_history", { beforeId });
+export function listHistory(beforeId: number | null = null, includeCount = true) {
+  return invoke<HistoryPageResult>("list_history", { beforeId, ...(!includeCount && { includeCount }) });
 }
 
-export function inspectMedia(url: string, cookiesPath: string) {
+export function inspectMedia(url: string, cookiesPath: string, operationId?: string) {
   return invoke<VideoMetadata>("inspect_media", {
     url,
     cookiesPath: cookiesPath || null,
+    ...(operationId === undefined ? {} : { operationId }),
   });
 }
 
@@ -170,8 +171,8 @@ export async function pickLocalAudio() {
   return typeof path === "string" ? path : null;
 }
 
-export function inspectLocalAudio(path: string) {
-  return invoke<VideoMetadata>("inspect_local_audio", { path });
+export function inspectLocalAudio(path: string, operationId?: string) {
+  return invoke<VideoMetadata>("inspect_local_audio", { path, ...(operationId === undefined ? {} : { operationId }) });
 }
 
 export function openExternalUrl(url: string) {
@@ -211,8 +212,8 @@ export function getTranscriptionResumeStage(url: string, duration: number) {
   return invoke<TranscriptionResumeStage | null>("transcription_resume_stage", { url, duration });
 }
 
-export function cancelJob() {
-  return invoke("cancel_job");
+export function cancelJob(operationId?: string) {
+  return operationId === undefined ? invoke("cancel_job") : invoke("cancel_job", { operationId });
 }
 
 export function loadHistory(id: number) {

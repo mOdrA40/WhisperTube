@@ -11,6 +11,15 @@ use crate::state::{AppState, OperationState};
 const TRAY_ID: &str = "transcription-background";
 const OPEN_ID: &str = "transcription-background-open";
 
+pub(crate) fn holds_critical_operation(state: &AppState) -> bool {
+    state.operation.lock().map_or(true, |operation| {
+        matches!(
+            *operation,
+            OperationState::ResettingData | OperationState::AppUpdating
+        )
+    })
+}
+
 fn ensure_tray<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         return tray.set_visible(true).map_err(|error| error.to_string());
@@ -67,6 +76,10 @@ fn intercept_close(
         Ok(OperationState::Transcribing | OperationState::Finalizing) => {
             prevent_close();
             background()
+        }
+        Ok(OperationState::ResettingData | OperationState::AppUpdating) => {
+            prevent_close();
+            Ok(())
         }
         Ok(_) => Ok(()),
         Err(error) => {
@@ -132,7 +145,7 @@ mod tests {
     fn active_job_close_hides_without_releasing_or_cancelling_the_worker() {
         for finalizing in [false, true] {
             let state = AppState::default();
-            let mut guard = JobGuard::reserve(&state).unwrap();
+            let mut guard = JobGuard::reserve(&state, None).unwrap();
             if finalizing {
                 guard.begin_finalization().unwrap();
             }
@@ -161,7 +174,7 @@ mod tests {
             assert!(!visible.get());
             assert!(tray.get());
             assert!(!state.cancelled.load(Ordering::SeqCst));
-            assert!(JobGuard::reserve(&state).is_err());
+            assert!(JobGuard::reserve(&state, None).is_err());
             guard.mark_running().unwrap();
             drop(guard);
             // Finishing must not close/reopen the hidden window or lose the tray.
@@ -183,8 +196,6 @@ mod tests {
             OperationState::HistoryDeleting,
             OperationState::HistoryExporting,
             OperationState::HistoryRevealing,
-            OperationState::AppUpdating,
-            OperationState::ResettingData,
         ] {
             intercept_close(
                 Ok(operation),
@@ -192,6 +203,20 @@ mod tests {
                 || panic!("must not create a tray"),
             )
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn close_keeps_critical_storage_operations_alive_without_hiding_the_window() {
+        for operation in [OperationState::ResettingData, OperationState::AppUpdating] {
+            let prevented = Cell::new(false);
+            intercept_close(
+                Ok(operation),
+                || prevented.set(true),
+                || panic!("must keep the window visible"),
+            )
+            .unwrap();
+            assert!(prevented.get());
         }
     }
 

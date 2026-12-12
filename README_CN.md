@@ -1,4 +1,4 @@
-# WhisperTube 0.2.4
+# WhisperTube
 
 WhisperTube 是一款 local-first 桌面应用，使用 `yt-dlp`、FFmpeg 和本地 Whisper/Qwen 引擎将本地音频文件及受支持平台的视频转换为转录文本。音频和转录过程都保留在用户设备上。
 
@@ -208,14 +208,14 @@ chmod +x scripts/setup-linux.sh scripts/build-linux.sh
 
 Linux 脚本会先构建固定版本的静态 FFmpeg 和 CPU engine，然后在
 `src-tauri/target/release/bundle/` 生成 Debian 和 AppImage bundle。
-其他发行版需要安装对应的 WebKitGTK、编译器、OpenSSL、FFmpeg 和打包依赖。为了
+其他发行版需要安装对应的 WebKitGTK、编译器、OpenSSL 和打包依赖。为了
 兼容 glibc，建议在计划支持的最旧基础发行版上构建。
 
 可选 workflow `.github/workflows/build-application-bundles.yml` 会在 GitHub
 的 Windows、macOS 和 Linux runner 上重复 native build。手动运行可获得临时
 artifact，或者 push 类似 `v0.1.0` 的应用 tag，将 NSIS、DMG、Debian 和 AppImage
 原生安装包发布到 GitHub Release。Windows 和 Linux 尚未签名；macOS 使用免费
-ad-hoc 签名，但 0.2.4 尚未经过 Apple notarize。
+ad-hoc 签名，尚未经过 Apple 公证。
 每个安装包都会附带 SHA-256 sidecar，应用 bundle 也会包含项目 license 和
 third-party notices。
 
@@ -251,7 +251,7 @@ third-party notices。
 - Metal/Vulkan 需要匹配的公开 GitHub Release asset。
 - 需要登录的视频依赖 yt-dlp 兼容性以及浏览器/平台的安全策略变化。
 - 目前没有 playlist/batch job、说话人分离、逐词字幕编辑或 runtime 自动更新。
-- macOS/Linux 已提供 native script 和 CI 构建，但 0.2.4 尚未完成签名、公证以及广泛的发行版/硬件 QA。
+- macOS 和 Linux 通过原生脚本和 CI 构建。macOS 使用 ad-hoc 签名。各平台签名、Apple 公证及跨发行版和硬件测试仍有限。
 - macOS/Linux bootstrap 会从固定 source archive 构建静态 FFmpeg；向干净机器分发仍需要完成各平台的依赖和许可证 QA。
 
 ## 许可证

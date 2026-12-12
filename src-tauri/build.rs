@@ -20,6 +20,9 @@ fn verify_runtime_pins() {
     let pins: serde_json::Value = serde_json::from_str(include_str!("runtime-pins.json")).unwrap();
     let pin = &pins["ytDlp"]["platforms"][platform];
     let root = PathBuf::from("runtime").join(platform);
+    if platform == "windows" {
+        println!("cargo:rerun-if-changed=../scripts/runtime-integrity.mjs");
+    }
     let path = root.join(pin["file"].as_str().unwrap());
     println!("cargo:rerun-if-changed={}", path.display());
     let result = build_support::verify_digest(&path, pin["sha256"].as_str().unwrap());
@@ -41,11 +44,28 @@ fn verify_runtime_pins() {
     } else {
         let receipt = root.join(".ffmpeg-pin");
         println!("cargo:rerun-if-changed={}", receipt.display());
-        build_support::verify_ffmpeg_receipt(&path, &receipt, version)
+        let profile = ffmpeg["unixReceiptProfiles"][platform].as_str().unwrap();
+        build_support::verify_ffmpeg_receipt(&path, &receipt, version, profile)
     };
     assert!(
         result.is_ok(),
         "Pinned FFmpeg verification failed at {}. Rerun the platform setup: {result:?}",
         path.display()
     );
+    let backends: &[_] = if platform == "macos" {
+        &["cpu", "metal"]
+    } else {
+        &["cpu"]
+    };
+    for backend in backends {
+        let directory = root.join(backend);
+        println!("cargo:rerun-if-changed={}", directory.display());
+        build_support::verify_whisper_runtime(&directory, &pins["whisper"], platform == "windows")
+            .unwrap_or_else(|error| {
+                panic!(
+                    "Pinned Whisper runtime failed at {}. Rerun the platform setup: {error}",
+                    directory.display()
+                )
+            });
+    }
 }

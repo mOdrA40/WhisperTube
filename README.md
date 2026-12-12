@@ -1,4 +1,4 @@
-# WhisperTube 0.2.4
+# WhisperTube
 
 WhisperTube is a local-first desktop app that turns local audio files and videos from supported platforms into transcripts using `yt-dlp`, FFmpeg, and local Whisper/Qwen engines. Audio and transcript processing stay on the user's device.
 
@@ -56,9 +56,10 @@ For predictable disk and memory use, transcription is limited to on-demand media
 YouTube replays still marked `post_live` can be inspected once the stream has
 ended and its duration is known. Before transcription, the download rechecks
 that status and duration, fails on unavailable fragments, and verifies decoded
-audio. If the available audio is shorter than the video metadata, transcription
-uses that audio and displays its actual coverage with a duration warning; it
-does not claim the entire video was transcribed. Wait for YouTube processing
+audio. For ended YouTube streams, WhisperTube measures the downloaded audio
+locally before conversion. It uses that duration even if the video metadata
+underestimates or overestimates it by several seconds. A warning shows both
+durations when they differ by more than two seconds. Wait for YouTube processing
 and check again if you need the complete replay.
 Members-only replays still require cookies from an account with access.
 
@@ -154,7 +155,7 @@ installation instructions if the runner is unavailable; it does not skip the tes
 
 #### Microsoft C++ Build Tools
 
-Install Visual Studio Build Tools 2022 and select the **Desktop development with C++** workload. Keep the MSVC compiler and a Windows SDK selected. WebView2 Runtime is normally already available on Windows 10/11.
+Install Visual Studio Build Tools and select the **Desktop development with C++** workload. Keep the MSVC x64 compiler and a Windows SDK selected. The setup copies and verifies the Microsoft CRT and OpenMP redistributable DLLs next to the bundled CPU engine. WebView2 Runtime is normally already available on Windows 10/11.
 
 ### 3. Open PowerShell in the project folder
 
@@ -217,6 +218,10 @@ working CUDA target on supported Windows NVIDIA systems; manual targets let
 you choose a specific CUDA or Vulkan device.
 
 The CUDA package is large, so it is deliberately excluded from the base setup. The app downloads it into user app storage and verifies its SHA-256 before activation.
+
+On Linux x64, manually provisioned Qwen CUDA accepts numeric and UUID masks in
+`CUDA_VISIBLE_DEVICES`. The driver resolves the mask, including `CUDA_DEVICE_ORDER`,
+and WhisperTube restricts the worker to the selected GPU's UUID.
 
 For development-only CUDA files under `src-tauri/runtime-dev/windows`, run
 `npm run clean:dev-runtime` when you want to remove the developer runtime. This
@@ -330,7 +335,7 @@ Install Tauri's system dependencies first:
 
 ```bash
 sudo apt-get update
-sudo apt-get install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils cmake pkg-config git nasm xz-utils
+sudo apt-get install libwebkit2gtk-4.1-dev build-essential curl wget file perl libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils cmake pkg-config git nasm xz-utils
 ```
 
 Then run:
@@ -344,7 +349,15 @@ chmod +x scripts/setup-linux.sh scripts/build-linux.sh
 The Linux script builds a pinned static FFmpeg and CPU whisper engine; the
 application script requests Debian and AppImage bundles. Outputs are written under
 `src-tauri/target/release/bundle/`. Other distributions need their equivalent
-WebKitGTK, compiler, OpenSSL, FFmpeg, and packaging packages.
+WebKitGTK, compiler, OpenSSL, and packaging dependencies.
+
+yt-dlp uses the bundled FFmpeg for delegated HLS downloads. Run platform setup
+again if your Linux runtime predates HTTPS support or your macOS runtime
+predates TLS 1.3 support. macOS setup builds FFmpeg with static OpenSSL from
+Homebrew and verifies a delegated HLS download from a TLS 1.3-only server.
+On Linux, including AppImage, bundled FFmpeg uses an available CA bundle from
+the host distribution. On macOS it uses `/etc/ssl/cert.pem` by default. An
+explicit `SSL_CERT_FILE` takes precedence on both platforms.
 
 The Linux bundle should be built on the oldest supported base distribution;
 glibc compatibility can prevent a bundle built on a newer distribution from
@@ -357,9 +370,14 @@ manually to get short-lived workflow artifacts. To publish native NSIS, DMG,
 Debian and AppImage installers, push an unused `vX.Y.Z` application tag matching
 all three version manifests. Updater artifacts use Tauri signatures for update verification;
 Windows has no Authenticode signing yet, and macOS uses a free ad-hoc signature
-but is not Apple-notarized in 0.2.4.
+without Apple notarization.
 Each installer is accompanied by a SHA-256 sidecar. The application bundles
 also contain the project license and third-party notices.
+
+The manual `metal_smoke` workflow input runs native inference and the
+initialization failure checks against both bundled Metal engines. It uses
+matching GPU runners configured through `WHISPERTUBE_METAL_ARM64_RUNNER` and
+`WHISPERTUBE_METAL_X64_RUNNER`.
 
 ## Accelerator releases for maintainers
 
@@ -424,7 +442,7 @@ Tauri selects the platform-specific app-local-data directory. WhisperTube stores
 3. Protected downloads depend on the exported cookies format, yt-dlp compatibility, and platform authentication behavior.
 4. Login-protected downloads can break when a platform changes authentication, anti-bot, or extractor requirements.
 5. There are no playlist/batch jobs, speaker diarization, word-level subtitle editing, or runtime/model auto-updates yet. App updates are handled by the signed Tauri updater; see [`docs/UPDATER.md`](docs/UPDATER.md).
-6. macOS/Linux builds are available from native scripts and CI. macOS uses an ad-hoc signature but is not notarized; Windows/Linux signing and broad distro/hardware QA are not complete in 0.2.4.
+6. Native scripts and CI build macOS and Linux packages. macOS uses ad-hoc signing. Platform signing, notarization, and broad distro and hardware QA are still in progress.
 7. macOS/Linux bootstrap builds FFmpeg statically from a pinned source archive; clean-machine redistribution and license QA are still required.
 
 ## License

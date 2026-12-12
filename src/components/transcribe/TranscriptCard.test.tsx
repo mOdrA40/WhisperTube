@@ -15,6 +15,7 @@ it("shows a persisted recovery warning when reopening a transcript", () => {
 it.each([
   { duration: 1, sourceDuration: 60, actual: "00:01", source: "01:00" },
   { duration: 3780, sourceDuration: 3788, actual: "1:03:00", source: "1:03:08" },
+  { duration: 4485, sourceDuration: 4469, actual: "1:14:45", source: "1:14:29" },
 ])("shows $actual of $source without claiming the full source was transcribed", ({ duration, sourceDuration, actual, source }) => {
   render(<I18nProvider><TranscriptCard result={{ historyId: 1, title: "Available audio", channel: "Channel", language: "en", duration, sourceDuration,
     model: "base", backend: "cpu", segments: [], text: "", txtPath: "", srtPath: "", vttPath: "", audioPath: null }}

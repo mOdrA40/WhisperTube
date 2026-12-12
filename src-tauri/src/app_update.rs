@@ -21,6 +21,8 @@ mod debian;
 pub use debian::run_privileged_installer;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod macos_architecture;
 #[cfg(target_os = "macos")]
 pub use macos::run_privileged_installer;
 
@@ -164,12 +166,15 @@ async fn stream_package(
         checked_size(0, length, max_bytes)?;
     }
     let staging_root = staging_root.to_path_buf();
-    let file = tokio::task::spawn_blocking(move || {
-        if let Some(length) = total {
-            crate::resources::require_disk(&staging_root, length, "unduhan pembaruan")?;
+    let (file, disk_budget) = tokio::task::spawn_blocking(move || {
+        let available = crate::resources::available_disk_bytes(&staging_root)
+            .ok_or("Ruang disk untuk pembaruan tidak dapat diperiksa.")?;
+        if available < total.unwrap_or(1) {
+            return Err("Ruang disk tidak cukup untuk menyimpan pembaruan.".into());
         }
-        tempfile::tempfile_in(staging_root)
-            .map_err(|error| format!("File sementara pembaruan: {error}"))
+        let file = tempfile::tempfile_in(staging_root)
+            .map_err(|error| format!("File sementara pembaruan: {error}"))?;
+        Ok::<_, String>((file, available))
     })
     .await
     .map_err(|error| format!("Gagal menyiapkan staging pembaruan: {error}"))??;
@@ -184,9 +189,10 @@ async fn stream_package(
         .map_err(|e| format!("Unduhan pembaruan terputus: {}", e.without_url()))?
     {
         size = checked_size(size, chunk.len() as u64, max_bytes)?;
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("Gagal menyimpan pembaruan: {e}"))?;
+        if size > disk_budget {
+            return Err("Ruang disk tidak cukup untuk menyimpan pembaruan.".into());
+        }
+        file.write_all(&chunk).await.map_err(update_write_error)?;
         if crate::network::download_progress_due(started.elapsed(), &mut last) {
             emit(size, total, false);
         }
@@ -194,11 +200,17 @@ async fn stream_package(
     if size == 0 || total.is_some_and(|length| length != size) {
         return Err("Paket pembaruan kosong atau belum selesai diunduh.".into());
     }
-    file.flush()
-        .await
-        .map_err(|e| format!("Gagal menyelesaikan file pembaruan: {e}"))?;
+    file.flush().await.map_err(update_write_error)?;
     emit(size, Some(size), true);
     Ok(file.into_std().await)
+}
+
+fn update_write_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        "Ruang disk tidak cukup untuk menyimpan pembaruan.".into()
+    } else {
+        format!("Gagal menyimpan file pembaruan: {error}")
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -465,8 +477,13 @@ pub async fn install_app_update(
                 .map_err(|e| format!("Pemasangan pembaruan AppImage gagal: {e}"));
         }
         #[cfg(target_os = "macos")]
-        if macos::system_installation_needs_authorization(false)? {
-            return macos::request_install(&bytes, &update.version, &update.signature);
+        {
+            update.verify(&bytes)
+                .map_err(|e| format!("Verifikasi paket macOS gagal: {e}"))?;
+            macos_architecture::verify(&bytes, std::env::consts::ARCH)?;
+            if macos::system_installation_needs_authorization(false)? {
+                return macos::request_install(&bytes, &update.version, &update.signature);
+            }
         }
         match update.install(&bytes) {
             Ok(()) => Ok(()),

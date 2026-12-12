@@ -46,6 +46,7 @@ export function HistoryPage({ history, hasMore, loadingMore, operationActive, on
   const cancelDeleteButtonRef = useRef<HTMLButtonElement>(null);
   const deleteDialogRef = useRef<HTMLDivElement>(null);
   const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const refreshButtonRef = useRef<HTMLButtonElement>(null);
   const deleteDialogWasOpen = useRef(false);
   const selectableIds = history.slice(0, MAX_DELETE_SELECTION).map((item) => item.id);
   const allSelected = selectableIds.length > 0 && selectableIds.every((id) => selectedIds.has(id));
@@ -129,8 +130,6 @@ export function HistoryPage({ history, hasMore, loadingMore, operationActive, on
     if (!pendingDeleteIds && !filesTarget) return;
     deleteDialogWasOpen.current = true;
     cancelDeleteButtonRef.current?.focus({ preventScroll: true });
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         if (deletingRef.current) return;
@@ -142,14 +141,14 @@ export function HistoryPage({ history, hasMore, loadingMore, operationActive, on
     document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
-      document.body.style.overflow = previousOverflow;
     };
   }, [pendingDeleteIds, filesTarget]);
 
   useEffect(() => {
     if (!pendingDeleteIds && !filesTarget && deleteDialogWasOpen.current) {
       deleteDialogWasOpen.current = false;
-      deleteTriggerRef.current?.focus({ preventScroll: true });
+      const trigger = deleteTriggerRef.current;
+      (trigger?.isConnected ? trigger : refreshButtonRef.current)?.focus({ preventScroll: true });
       deleteTriggerRef.current = null;
     }
   }, [pendingDeleteIds, filesTarget]);
@@ -163,7 +162,7 @@ export function HistoryPage({ history, hasMore, loadingMore, operationActive, on
           <p>{t("history.description")}</p>
         </div>
         <div className="history-actions">
-          <button type="button" className="secondary-button" onClick={onRefresh} disabled={operationActive}>
+          <button ref={refreshButtonRef} type="button" className="secondary-button" onClick={onRefresh} disabled={operationActive}>
             <ArrowClockwiseIcon aria-hidden="true" size={16} /> {t("history.refresh")}
           </button>
           {history.length > 0 && (
@@ -335,7 +334,10 @@ export function HistoryPage({ history, hasMore, loadingMore, operationActive, on
               {(file.available || file.pendingDeletion) && <code>{file.path}</code>}
               <button type="button" className="secondary-button" disabled={operationActive || !file.available} onClick={() => {
                 setFilesError(null);
-                void onRevealFile(filesTarget.id, file.kind).catch((cause) => setFilesError(friendlyError(cause)));
+                const request = filesRequest.current;
+                void onRevealFile(filesTarget.id, file.kind).catch((cause) => {
+                  if (request === filesRequest.current) setFilesError(friendlyError(cause));
+                });
               }}><FolderOpenIcon aria-hidden="true" size={16} /> {t("history.openLocation")}</button>
             </article>)}</div>
             {filesError && <p role="alert" className="bad-text">{filesError}</p>}

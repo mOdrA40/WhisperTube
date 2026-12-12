@@ -6,6 +6,8 @@ export function useModalFocus(ref: RefObject<HTMLElement | null>, open: boolean)
   useLayoutEffect(() => {
     const dialog = ref.current;
     if (!open || !dialog) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const focusable = () => [...dialog.querySelectorAll<HTMLElement>(
       "button, a[href], input, select, textarea, [tabindex]",
     )].filter((element) => element.tabIndex >= 0 && !element.matches(":disabled, input[type='hidden']") &&
@@ -54,6 +56,7 @@ export function useModalFocus(ref: RefObject<HTMLElement | null>, open: boolean)
     observer.observe(dialog, { attributes: true, attributeFilter: ["disabled", "hidden", "tabindex"], childList: true, subtree: true });
     focusInside();
     return () => {
+      document.body.style.overflow = previousOverflow;
       observer.disconnect();
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("focusin", focusInside);

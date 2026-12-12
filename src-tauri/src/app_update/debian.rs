@@ -100,6 +100,25 @@ fn ensure_trusted_installation() -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
+fn has_controlling_terminal() -> bool {
+    // stdin is reserved for the package. sudo reads passwords from /dev/tty.
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .is_ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn sudo_arguments(has_terminal: bool) -> &'static [&'static str] {
+    if has_terminal {
+        &["--"]
+    } else {
+        &["-n", "--"]
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn request_install(bytes: &[u8], version: &str, signature: &str) -> Result<(), String> {
     ensure_trusted_installation()?;
     let start = |program: &str, arguments: &[&str]| {
@@ -112,7 +131,7 @@ pub(super) fn request_install(bytes: &[u8], version: &str, signature: &str) -> R
     let (mut child, polkit) = match start("/usr/bin/pkexec", &["--disable-internal-agent"]) {
         Ok(child) => (child, true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (
-            start("/usr/bin/sudo", &["--"])
+            start("/usr/bin/sudo", sudo_arguments(has_controlling_terminal()))
                 .map_err(|error| format!("Gagal membuka otorisasi pembaruan Debian: {error}"))?,
             false,
         ),
@@ -401,6 +420,12 @@ fn install_verified_deb(
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
+
+    #[test]
+    fn sudo_allows_a_prompt_only_with_a_controlling_terminal() {
+        assert_eq!(sudo_arguments(true), ["--"]);
+        assert_eq!(sudo_arguments(false), ["-n", "--"]);
+    }
 
     #[test]
     fn privileged_receiver_requires_signed_bytes_and_the_advertised_version() {

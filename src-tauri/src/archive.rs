@@ -67,7 +67,7 @@ pub fn find_file(
     for entry in fs::read_dir(root).map_err(|e| format!("Gagal membaca folder {label}: {e}"))? {
         let entry = entry.map_err(|e| format!("Gagal membaca entry {label}: {e}"))?;
         let path = entry.path();
-        if path.is_dir() {
+        if ordinary_entry_is_directory(&path, label)? {
             if let Some(found) = find_file(&path, file_name, label, cancelled)? {
                 return Ok(Some(found));
             }
@@ -91,11 +91,11 @@ pub fn copy_tree(
         let entry = entry.map_err(|e| format!("Gagal membaca entry {label}: {e}"))?;
         let source_path = entry.path();
         let destination_path = destination.join(entry.file_name());
-        if source_path.is_dir() {
+        if ordinary_entry_is_directory(&source_path, label)? {
             copy_tree(&source_path, &destination_path, label, cancelled)?;
         } else {
-            let mut input =
-                File::open(&source_path).map_err(|e| format!("Gagal membuka {label}: {e}"))?;
+            let mut input = crate::durable::open_regular_read(&source_path)
+                .map_err(|e| format!("Gagal membuka {label}: {e}"))?;
             let mut output = File::create(&destination_path)
                 .map_err(|e| format!("Gagal membuat {label}: {e}"))?;
             crate::io_cancel::copy(&mut input, &mut output, cancelled)
@@ -111,6 +111,15 @@ pub fn copy_tree(
         }
     }
     Ok(())
+}
+
+fn ordinary_entry_is_directory(path: &Path, label: &str) -> Result<bool, String> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|e| format!("Gagal memeriksa entry {label}: {e}"))?;
+    if crate::durable::is_link(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
+        return Err(format!("Folder {label} memiliki entry yang tidak aman."));
+    }
+    Ok(metadata.is_dir())
 }
 
 #[cfg(test)]

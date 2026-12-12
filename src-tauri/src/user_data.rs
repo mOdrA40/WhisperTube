@@ -27,6 +27,10 @@ fn cleanup_targets(root: &Path) -> Vec<String> {
             errors.push(error);
         }
     }
+    #[cfg(windows)]
+    if let Err(error) = remove_dir_if_present(&root.join("branding")) {
+        errors.push(error);
+    }
     // Do not remove recovery files when the database itself could not be
     // removed (for example another handle still owns it).
     if let Err(error) = remove_file_if_present(&root.join("whispertube.db")) {
@@ -67,6 +71,12 @@ pub(crate) fn ensure_recovery_files_removed(root: &Path) -> Result<(), String> {
 pub fn reset(app: &AppHandle) -> Result<(), String> {
     let root = paths::app_data_dir(app)?;
     let mut errors = cleanup_targets(&root);
+    #[cfg(windows)]
+    if let Err(error) =
+        crate::completion_notifications::windows::cleanup_identity(&app.config().identifier)
+    {
+        errors.push(error);
+    }
 
     // Rebuild the baseline even when cleanup was only partially successful. This
     // keeps history queries and future downloads usable after a locked/denied path.

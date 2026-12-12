@@ -187,12 +187,12 @@ impl UsageMonitor {
                         *cached = current;
                     }
                 }
-                let started = Instant::now();
-                while started.elapsed() < USAGE_SAMPLE_INTERVAL {
+                let next_sample = Instant::now() + USAGE_SAMPLE_INTERVAL;
+                while let Some(remaining) = next_sample.checked_duration_since(Instant::now()) {
                     if thread_stop.load(Ordering::SeqCst) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::park_timeout(remaining);
                 }
             }
         });
@@ -288,6 +288,7 @@ impl Drop for UsageMonitor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _ = thread.join();
         }
     }
@@ -351,10 +352,6 @@ fn detect_nvidia_snapshot(cancelled: Option<&AtomicBool>) -> (Vec<GpuInfo>, Opti
             (Vec::new(), None)
         }
     }
-}
-
-pub fn detect_nvidia_driver_version(cancelled: Option<&AtomicBool>) -> Option<String> {
-    detect_nvidia_snapshot(cancelled).1
 }
 
 fn parse_nvidia_snapshot(output: &[u8]) -> (Vec<GpuInfo>, Option<String>) {
@@ -521,24 +518,54 @@ fn ordered_nvidia_devices(devices: &[GpuInfo]) -> Vec<GpuInfo> {
 }
 
 fn cuda_visible_nvidia_devices(devices: &[GpuInfo]) -> Vec<GpuInfo> {
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    if let Some(mask) = std::env::var_os("CUDA_VISIBLE_DEVICES") {
-        // Some Windows drivers treat an empty value as unset. Preserve the
-        // documented empty-mask behavior before asking the driver to enumerate.
-        if mask.is_empty() {
-            return Vec::new();
-        }
-        // CUDA interprets numeric masks in its own enumeration order, including
-        // CUDA_DEVICE_ORDER. NVML indices cannot resolve these ordinals.
-        return match cuda_visible_device_uuids() {
-            Ok(uuids) => nvidia_devices_for_cuda_uuids(devices, Some(&uuids)),
-            Err(error) => {
-                eprintln!("WhisperTube: visibilitas perangkat CUDA tidak dapat diperiksa: {error}");
-                Vec::new()
-            }
-        };
+    #[cfg(all(
+        any(target_os = "linux", target_os = "windows"),
+        target_arch = "x86_64"
+    ))]
+    {
+        filter_cuda_visibility(
+            devices,
+            std::env::var_os("CUDA_VISIBLE_DEVICES").as_deref(),
+            cuda_visible_device_uuids,
+        )
     }
-    nvidia_devices_for_cuda_uuids(devices, None)
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "windows"),
+        target_arch = "x86_64"
+    )))]
+    {
+        nvidia_devices_for_cuda_uuids(devices, None)
+    }
+}
+
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        target_arch = "x86_64"
+    ),
+    test
+))]
+fn filter_cuda_visibility(
+    devices: &[GpuInfo],
+    mask: Option<&std::ffi::OsStr>,
+    query_uuids: impl FnOnce() -> Result<Vec<String>, String>,
+) -> Vec<GpuInfo> {
+    let Some(mask) = mask else {
+        return nvidia_devices_for_cuda_uuids(devices, None);
+    };
+    // Some Windows drivers treat an empty mask as unset.
+    if mask.is_empty() || mask.to_str().is_none() || devices.is_empty() {
+        return Vec::new();
+    }
+    // Let CUDA interpret the mask in its own enumeration order, including
+    // CUDA_DEVICE_ORDER. Only the returned UUIDs may identify physical GPUs.
+    match query_uuids() {
+        Ok(uuids) => nvidia_devices_for_cuda_uuids(devices, Some(&uuids)),
+        Err(error) => {
+            eprintln!("WhisperTube: visibilitas perangkat CUDA tidak dapat diperiksa: {error}");
+            Vec::new()
+        }
+    }
 }
 
 fn nvidia_devices_for_cuda_uuids(
@@ -566,55 +593,42 @@ fn nvidia_devices_for_cuda_uuids(
         .collect()
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+))]
 fn cuda_visible_device_uuids() -> Result<Vec<String>, String> {
-    use std::ffi::c_void;
-
     type CuInit = unsafe extern "system" fn(u32) -> i32;
     type CuDeviceGetCount = unsafe extern "system" fn(*mut i32) -> i32;
     type CuDeviceGet = unsafe extern "system" fn(*mut i32, i32) -> i32;
     type CuDeviceGetUuid = unsafe extern "system" fn(*mut [u8; 16], i32) -> i32;
-    type FarProc = unsafe extern "system" fn() -> isize;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, name: *const u8) -> Option<FarProc>;
-        fn FreeLibrary(module: *mut c_void) -> i32;
+    let driver_error = |error| format!("CUDA Driver API tidak tersedia: {error}");
+    // SAFETY: load the NVIDIA driver from System32 on Windows or through the
+    // platform loader on Linux (which also finds distro and WSL driver installs).
+    #[cfg(target_os = "windows")]
+    let library = unsafe {
+        use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        Library::load_with_flags("nvcuda.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)
     }
+    .map(libloading::Library::from)
+    .map_err(driver_error)?;
+    #[cfg(target_os = "linux")]
+    let library = unsafe { libloading::Library::new("libcuda.so.1") }.map_err(driver_error)?;
 
-    struct DriverLibrary(*mut c_void);
-    impl Drop for DriverLibrary {
-        fn drop(&mut self) {
-            // SAFETY: this handle came from LoadLibraryExW and is released once.
-            unsafe { FreeLibrary(self.0) };
-        }
-    }
-
-    unsafe fn symbol<T: Copy>(module: *mut c_void, name: &'static [u8]) -> Result<T, String> {
-        // SAFETY: each caller supplies a NUL-terminated exported CUDA API name.
-        let address = unsafe { GetProcAddress(module, name.as_ptr()) }
-            .ok_or_else(|| "CUDA Driver API yang diperlukan tidak tersedia.".to_string())?;
-        // SAFETY: callers declare the documented CUDA signature for each symbol;
-        // all of these Windows function pointer types have the same size.
-        Ok(unsafe { std::mem::transmute_copy(&address) })
-    }
-
-    let name = "nvcuda.dll\0".encode_utf16().collect::<Vec<_>>();
-    // SAFETY: name is terminated UTF-16. LOAD_LIBRARY_SEARCH_SYSTEM32 prevents
-    // a writable application/PATH directory from supplying the driver DLL.
-    let handle = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), 0x0000_0800) };
-    if handle.is_null() {
-        return Err("Driver nvcuda.dll tidak tersedia di System32.".into());
-    }
-    let _library = DriverLibrary(handle);
     // SAFETY: signatures match the CUDA Driver API, including the 16-byte CUuuid.
+    // The symbols borrow the library, which stays loaded for every call below.
     let (init, get_count, get_device, get_uuid) = unsafe {
         (
-            symbol::<CuInit>(handle, b"cuInit\0")?,
-            symbol::<CuDeviceGetCount>(handle, b"cuDeviceGetCount\0")?,
-            symbol::<CuDeviceGet>(handle, b"cuDeviceGet\0")?,
-            symbol::<CuDeviceGetUuid>(handle, b"cuDeviceGetUuid_v2\0")?,
+            library.get::<CuInit>(b"cuInit\0").map_err(driver_error)?,
+            library
+                .get::<CuDeviceGetCount>(b"cuDeviceGetCount\0")
+                .map_err(driver_error)?,
+            library
+                .get::<CuDeviceGet>(b"cuDeviceGet\0")
+                .map_err(driver_error)?,
+            library
+                .get::<CuDeviceGetUuid>(b"cuDeviceGetUuid_v2\0")
+                .map_err(driver_error)?,
         )
     };
     // SAFETY: initialization takes no pointers; flags must be zero.
@@ -1536,6 +1550,44 @@ mod tests {
     }
 
     #[test]
+    fn cuda_masks_use_driver_uuids_without_guessing_physical_indices() {
+        let devices = super::parse_nvidia_devices(
+            b"0, GPU A, GPU-aaaaaaaa, 8192, 7000, 535.54\n1, GPU B, GPU-bbbbbbbb, 16384, 6000, 535.54\n",
+        );
+        for mask in ["0", "GPU-bbbbbbbb", "0,-1,1"] {
+            // The driver reports ordinal 0 as GPU B, e.g. with FASTEST_FIRST.
+            let selected = super::filter_cuda_visibility(&devices, Some(mask.as_ref()), || {
+                Ok(vec!["GPU-bbbbbbbb".into()])
+            });
+            assert_eq!(selected.len(), 1, "{mask}");
+            assert_eq!(selected[0].device_index, Some(1), "{mask}");
+            let mut worker = std::process::Command::new("whispertube");
+            super::configure_cuda_command(&mut worker, &selected[0]).unwrap();
+            assert_eq!(
+                worker.get_envs().next(),
+                Some((
+                    "CUDA_VISIBLE_DEVICES".as_ref(),
+                    Some("GPU-bbbbbbbb".as_ref())
+                ))
+            );
+        }
+        assert_eq!(
+            super::filter_cuda_visibility(&devices, None, || panic!("no mask")).len(),
+            2
+        );
+        assert!(
+            super::filter_cuda_visibility(&devices, Some("".as_ref()), || { panic!("empty mask") })
+                .is_empty()
+        );
+        assert!(
+            super::filter_cuda_visibility(&devices, Some("0".as_ref()), || {
+                Err("driver unavailable".into())
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn combined_nvidia_query_preserves_devices_and_driver_validation() {
         let output = b"0, GPU A, GPU-aaaaaaaa, 8192, 0, 528.33\n1, GPU B, GPU-bbbbbbbb, 16384, 8192, 528.33\n";
         let (devices, driver) = super::parse_nvidia_snapshot_output(output);
@@ -1590,7 +1642,10 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "windows"),
+        target_arch = "x86_64"
+    ))]
     #[test]
     fn native_cuda_driver_uuids_match_physical_inventory() {
         let (devices, driver) = super::detect_nvidia_snapshot(None);

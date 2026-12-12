@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { PulseIcon } from "@phosphor-icons/react/dist/csr/Pulse";
 import { StopCircleIcon } from "@phosphor-icons/react/dist/csr/StopCircle";
 import { GaugeIcon } from "@phosphor-icons/react/dist/csr/Gauge";
@@ -14,10 +15,11 @@ type ProgressCardProps = {
   backend: BackendChoice;
   networkSpeedBytesPerSecond: number | null;
   transcriptionElapsedMs: number | null;
+  transcriptionStartedAt?: number | null;
   onCancel: () => void;
 };
 
-export function ProgressCard({ progress, selectedModel, backend, networkSpeedBytesPerSecond, transcriptionElapsedMs, onCancel }: ProgressCardProps) {
+export function ProgressCard({ progress, selectedModel, backend, networkSpeedBytesPerSecond, transcriptionElapsedMs, transcriptionStartedAt, onCancel }: ProgressCardProps) {
   const { t } = useI18n();
   const percent = Math.max(0, Math.min(100, progress.percent));
   const actualBackend = progress.backend;
@@ -63,7 +65,7 @@ export function ProgressCard({ progress, selectedModel, backend, networkSpeedByt
             <div className="progress-metric">
               <TimerIcon aria-hidden="true" size={13} />
               <span>{t("progress.elapsedTime")}</span>
-              <strong>{formatElapsedDuration(transcriptionElapsedMs)}</strong>
+              <ElapsedTime startedAt={transcriptionStartedAt ?? null} elapsedMs={transcriptionElapsedMs} />
             </div>
           </div>
         </div>
@@ -92,6 +94,19 @@ export function ProgressCard({ progress, selectedModel, backend, networkSpeedByt
       </div>
     </div>
   );
+}
+
+function ElapsedTime({ startedAt, elapsedMs }: { startedAt: number | null; elapsedMs: number | null }) {
+  const [now, setNow] = useState(() => performance.now());
+  useEffect(() => {
+    if (startedAt === null) return;
+    const tick = () => setNow(performance.now());
+    tick();
+    // Match the displayed precision and update only the elapsed-time label.
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
+  return <strong>{formatElapsedDuration(startedAt === null ? elapsedMs : Math.max(0, now - startedAt))}</strong>;
 }
 
 function formatUsage(value: number | null, fallback: string) {

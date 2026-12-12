@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { assertRuntimeDigest, runtimePins, verifyPinnedYtDlp, verifyWhisperRuntime, writeWhisperReceipt } from "./runtime-integrity.mjs";
+import { assertRuntimeDigest, runtimePins, verifyPinnedFfmpeg, verifyPinnedYtDlp, verifyWhisperRuntime, writeWhisperReceipt } from "./runtime-integrity.mjs";
 
 test("runtime digest accepts exact bytes and rejects old, changed, empty and absent files without execution", () => {
   const temporaryRoot = realpathSync(tmpdir());
@@ -39,15 +39,25 @@ test("all setup versions, hashes and asset names match the shared packaging pins
     assert.ok(setup.includes(`"${runtimePins.ytDlp.version}"`));
     assert.ok(setup.includes(`"${pin.sha256}"`));
     assert.ok(setup.includes(`/${pin.asset}"`));
+    assert.ok(setup.includes(`"${runtimePins.ffmpeg.version}"`));
     assert.match(pin.sha256, /^[a-f0-9]{64}$/);
     if (platform === "windows") {
       assert.ok(setup.includes(`"${runtimePins.whisper.windowsAssetTag}"`));
       assert.ok(setup.includes(`"${runtimePins.whisper.windowsArchiveSha256}"`));
+      assert.ok(setup.includes(`"${runtimePins.ffmpeg.windowsArchiveSha256}"`));
+      assert.ok(setup.includes(`"${runtimePins.ffmpeg.windowsBinarySha256}"`));
     } else {
       assert.ok(setup.includes(`"${runtimePins.whisper.unixSourceRevision}"`));
+      assert.ok(setup.includes(`"${runtimePins.ffmpeg.sourceSha256}"`));
       assert.match(setup, /record-whisper/);
     }
   }
+  const accelerators = readFileSync(new URL("../.github/workflows/build-accelerator-packs.yml", import.meta.url), "utf8");
+  assert.ok(accelerators.includes(runtimePins.whisper.unixSourceRevision));
+  const cudaSetup = readFileSync(new URL("./install-cuda-engine.ps1", import.meta.url), "utf8");
+  const cudaRust = readFileSync(new URL("../src-tauri/src/models.rs", import.meta.url), "utf8");
+  const cudaPin = /\$CudaSha256\s*=\s*"([a-f0-9]{64})"/.exec(cudaSetup)?.[1];
+  assert.ok(cudaPin && cudaRust.includes(`"${cudaPin}"`), "CUDA archive checksum drifted");
   const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
   assert.match(config.build.beforeBuildCommand, /^node scripts\/validate-runtime\.mjs &&/);
   assert.equal(config.build.beforeBundleCommand, "node scripts/validate-runtime.mjs");
@@ -55,6 +65,32 @@ test("all setup versions, hashes and asset names match the shared packaging pins
   for (const platform of ["windows", "linux", "macos"]) {
     const overlay = JSON.parse(readFileSync(`src-tauri/tauri.${platform}.conf.json`, "utf8"));
     assert.deepEqual(overlay.bundle.resources, [`runtime/${platform}/**/*`, "../LICENSE", "../THIRD_PARTY_NOTICES.md"]);
+  }
+});
+
+test("macOS requires a TLS 1.3 FFmpeg receipt while Linux keeps its HTTPS receipt", () => {
+  const temporaryRoot = realpathSync(tmpdir());
+  const root = mkdtempSync(join(temporaryRoot, "runtime-ffmpeg-receipt-"));
+  try {
+    const bytes = Buffer.from("approved FFmpeg fixture; never execute");
+    const file = join(root, "ffmpeg");
+    const receipt = join(root, ".ffmpeg-pin");
+    const pin = `${runtimePins.ffmpeg.version} ${createHash("sha256").update(bytes).digest("hex")}`;
+    writeFileSync(file, bytes);
+    writeFileSync(receipt, pin);
+    for (const platform of ["linux", "macos"]) {
+      assert.throws(() => verifyPinnedFfmpeg(root, platform), /Jalankan setup runtime platform ulang/);
+    }
+    writeFileSync(receipt, `${pin} https\n`);
+    verifyPinnedFfmpeg(root, "linux");
+    assert.throws(() => verifyPinnedFfmpeg(root, "macos"), /Jalankan setup runtime platform ulang/);
+    writeFileSync(receipt, `${pin} https-tls13\n`);
+    verifyPinnedFfmpeg(root, "macos");
+    writeFileSync(file, "modified FFmpeg fixture");
+    assert.throws(() => verifyPinnedFfmpeg(root, "macos"), /Checksum runtime tidak cocok/);
+  } finally {
+    assert.equal(dirname(realpathSync(root)), temporaryRoot);
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

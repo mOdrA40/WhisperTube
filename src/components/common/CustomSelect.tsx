@@ -312,6 +312,8 @@ export function CustomSelect({
             id={listboxId}
             className="custom-select-options"
             role="listbox"
+            aria-label={ariaLabel}
+            aria-labelledby={ariaLabelledBy}
             tabIndex={-1}
           >
             {options.map((option, index) => {

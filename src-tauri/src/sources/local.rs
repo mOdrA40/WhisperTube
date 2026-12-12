@@ -22,6 +22,21 @@ pub(crate) fn configure_decode(command: &mut Command, recovering: bool) {
     }
 }
 
+pub(crate) fn add_media_input(command: &mut Command, path: &Path) {
+    // Decode self-contained recordings. Playlist, image-sequence and concat
+    // demuxers can open additional paths even with the file-only protocol.
+    const FORMATS: &str = "aac,ac3,aiff,amr,ape,asf,avi,caf,dts,eac3,flac,flv,loas,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mp3,mpeg,mpegts,mpegtsraw,mxf,ogg,rm,tta,w64,wav,wv";
+    command
+        .args([
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            FORMATS,
+            "-i",
+        ])
+        .arg(path);
+}
+
 #[cfg(test)]
 pub(crate) fn local_source(path: &Path) -> Result<(PathBuf, String), String> {
     local_source_cancelable(path, &AtomicBool::new(false))

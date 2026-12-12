@@ -67,6 +67,7 @@ export default function App() {
           hasResult={Boolean(app.result)}
           progress={app.progress}
           transcriptionElapsedMs={app.transcriptionElapsedMs}
+          transcriptionStartedAt={app.transcriptionStartedAt}
           selectedModel={app.selectedModel}
           backend={app.backend}
           system={app.system}
@@ -113,7 +114,7 @@ export default function App() {
           onInstallAccelerator={app.installAccelerator}
           onCancelAccelerator={app.cancelJob}
           onStart={app.startTranscription}
-          onRefreshCompute={app.refreshSystem}
+          onRefreshCompute={() => void app.refreshSystem()}
           onCopy={app.copyTranscript}
           onExport={app.exportFile}
           onRevealAudio={app.revealAudio}
@@ -126,7 +127,7 @@ export default function App() {
           hasMore={app.historyHasMore}
           loadingMore={app.loadingMoreHistory}
           operationActive={app.operationActive}
-          onRefresh={app.refreshSystem}
+          onRefresh={() => void app.refreshSystem("history")}
           onLoadMore={app.loadMoreHistory}
           onLoad={app.loadHistory}
           onDelete={app.deleteHistory}
@@ -141,7 +142,6 @@ export default function App() {
           cookiesPath={app.cookiesPath}
           system={app.system}
           models={app.models}
-          modelDownloadBlockReasons={app.modelDownloadBlockReasons}
           busy={app.operationActive}
           resettingData={app.resettingData}
           historyTotalCount={app.historyTotalCount}
@@ -160,14 +160,14 @@ export default function App() {
           onSelectCookiesFile={app.selectCookiesFile}
           onClearCookiesFile={app.clearCookiesFile}
           onOpenUrl={(url) => openExternalUrl(url).catch((cause) => app.setError(friendlyError(cause)))}
-          onDownloadModel={app.downloadModel}
+          onDownloadModel={(id) => void app.downloadModel(id, "auto")}
           onCancelModel={app.cancelJob}
           onRemoveModel={app.removeModel}
           onResetUserData={app.resetUserData}
           jobCache={app.jobCache}
           onLoadJobCache={app.loadJobCache}
           onDiscardJobCache={app.discardJobCache}
-          onRefresh={app.refreshSystem}
+          onRefresh={() => void app.refreshSystem()}
           onInstallCuda={app.installCuda}
           onCancelCuda={app.cancelJob}
           onInstallAccelerator={app.installAccelerator}

@@ -96,18 +96,13 @@ fn discard_in(root: &Path, committed: &HashSet<PathBuf>, id: &str) -> Result<(),
 }
 
 pub fn list(app: &AppHandle) -> Result<Vec<JobCacheEntry>, String> {
-    list_in(
-        &paths::jobs_dir(app)?,
-        &history::referenced_job_directories(app)?,
-    )
+    let root = paths::jobs_dir(app)?;
+    list_in(&root, &history::cache_exclusions(app, &root)?)
 }
 
 pub fn discard(app: &AppHandle, id: &str) -> Result<(), String> {
-    let result = discard_in(
-        &paths::jobs_dir(app)?,
-        &history::referenced_job_directories(app)?,
-        id,
-    );
+    let root = paths::jobs_dir(app)?;
+    let result = discard_in(&root, &history::cache_exclusions(app, &root)?, id);
     history::invalidate_job_storage_cache();
     result
 }

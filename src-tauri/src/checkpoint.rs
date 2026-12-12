@@ -528,6 +528,7 @@ fn read_saved_chunk(
 pub(crate) struct CheckpointRequest<'a> {
     pub request: &'a TranscriptRequest,
     pub verified_legacy_source: Option<&'a str>,
+    pub inference_model_bytes: Option<u64>,
 }
 
 /// The callback runs only missing/invalid chunks. It must return only after the
@@ -606,6 +607,13 @@ where
             // Reclaim their space before budgeting the full padded staging WAV.
             clear_chunk_scratch(&prefix)?;
             let chunk_bytes = (chunk.end - chunk.start).max(SAMPLE_RATE) * 2 + 44;
+            if let Some(model_bytes) = checkpoint.inference_model_bytes {
+                let required = chunk_bytes
+                    .saturating_mul(2)
+                    .saturating_add(model_bytes)
+                    .saturating_add(512 * 1024 * 1024);
+                crate::resources::require_memory(required, "inference potongan transkripsi")?;
+            }
             check_growth(chunk_bytes)?;
             audio.write_chunk(&chunk, &chunk_audio)?;
             let mut output = run(
@@ -639,7 +647,14 @@ where
             saved.output
         };
         progress(end_percent, reused);
-        if detected_language.is_none() && output.language != "unknown" {
+        if detected_language.is_none()
+            && !output.language.is_empty()
+            && output.language != "unknown"
+            && output
+                .segments
+                .iter()
+                .any(|segment| !segment.text.trim().is_empty())
+        {
             detected_language = Some(output.language.clone());
         }
         backends.insert(output.backend);
@@ -708,6 +723,7 @@ where
         CheckpointRequest {
             request,
             verified_legacy_source: None,
+            inference_model_bytes: None,
         },
         run,
         cancelled,
@@ -1118,6 +1134,7 @@ mod tests {
                 CheckpointRequest {
                     request,
                     verified_legacy_source: legacy_source,
+                    inference_model_bytes: None,
                 },
                 |_, _, _, _| Err("inference required".into()),
                 || false,
@@ -1174,6 +1191,7 @@ mod tests {
             CheckpointRequest {
                 request: &fixture.request,
                 verified_legacy_source: None,
+                inference_model_bytes: None,
             },
             |chunk, prefix, _, _| {
                 assert!(!prefix.with_extension("json").exists());
@@ -1422,6 +1440,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(languages, ["id", "id"]);
+    }
+
+    #[test]
+    fn silent_chunk_does_not_lock_whisper_auto_language() {
+        let mut fixture = Fixture::new(620);
+        fixture.request.language = "auto".into();
+        let mut languages = Vec::new();
+        let result = transcribe(
+            &fixture.audio(),
+            &fixture.root,
+            &fixture.request,
+            |_, _, language, _| {
+                languages.push(language.to_string());
+                if languages.len() == 1 {
+                    let mut silent = output("discarded");
+                    silent.language = "en".into();
+                    silent.segments.clear();
+                    Ok(silent)
+                } else {
+                    Ok(output("spoken"))
+                }
+            },
+            || false,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(languages, ["auto", "auto", "id"]);
+        assert_eq!(result.language, "id");
     }
 
     #[test]

@@ -29,6 +29,7 @@ type TranscribePageProps = {
   hasResult: boolean;
   progress: ProgressPayload;
   transcriptionElapsedMs: number | null;
+  transcriptionStartedAt?: number | null;
   selectedModel: ModelInfo | undefined;
   canStart: boolean;
   resumeStage: TranscriptionResumeStage | null;
@@ -91,6 +92,7 @@ export function TranscribePage({
   hasResult,
   progress,
   transcriptionElapsedMs,
+  transcriptionStartedAt,
   selectedModel,
   canStart,
   resumeStage,
@@ -176,7 +178,7 @@ export function TranscribePage({
             <li><span>3</span>{t("controls.transcribe")}</li>
           </ol>
         </div>}
-        {busy && <ProgressCard progress={progress} selectedModel={selectedModel} backend={backend} networkSpeedBytesPerSecond={networkSpeedBytesPerSecond} transcriptionElapsedMs={transcriptionElapsedMs} onCancel={onCancelTranscription} />}
+        {busy && <ProgressCard progress={progress} selectedModel={selectedModel} backend={backend} networkSpeedBytesPerSecond={networkSpeedBytesPerSecond} transcriptionElapsedMs={transcriptionElapsedMs} transcriptionStartedAt={transcriptionStartedAt} onCancel={onCancelTranscription} />}
         {result && !busy && (
           <TranscriptCard
             result={result}

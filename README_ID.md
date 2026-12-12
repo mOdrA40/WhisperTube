@@ -1,4 +1,4 @@
-# WhisperTube 0.2.4
+# WhisperTube
 
 WhisperTube adalah aplikasi desktop local-first untuk mengubah file audio lokal dan video dari platform yang didukung menjadi transkrip menggunakan `yt-dlp`, FFmpeg, dan mesin lokal Whisper/Qwen. Audio serta proses transkripsi tetap berada di perangkat pengguna.
 
@@ -241,7 +241,7 @@ chmod +x scripts/setup-linux.sh scripts/build-linux.sh
 Script Linux membangun FFmpeg statik yang dipin serta engine CPU, lalu membuat
 bundle Debian dan AppImage di
 `src-tauri/target/release/bundle/`. Distro lain membutuhkan padanan dependency
-WebKitGTK, compiler, OpenSSL, FFmpeg, dan packaging-nya sendiri. Untuk
+WebKitGTK, compiler, OpenSSL, dan dependensi pengemasan yang setara. Untuk
 kompatibilitas glibc, build sebaiknya dilakukan pada base distro tertua yang
 ingin didukung.
 
@@ -251,7 +251,7 @@ manual untuk mendapat artifact sementara, atau push tag aplikasi seperti
 `v0.1.0` untuk menerbitkan installer native NSIS, DMG, Debian, dan AppImage
 dalam GitHub Release. Artifact updater memiliki signature Tauri terpisah untuk
 verifikasi update; Windows belum memiliki Authenticode signing dan macOS memakai
-ad-hoc signing gratis tetapi belum dinotarize Apple pada 0.2.4.
+penandatanganan ad-hoc tanpa notarisasi Apple.
 Setiap installer memiliki sidecar SHA-256, dan bundle aplikasi menyertakan
 license project serta third-party notices.
 
@@ -289,7 +289,7 @@ Di Pengaturan, tinjau job belum selesai dan hapus cache retry tertentu untuk men
 - Metal/Vulkan memerlukan asset release GitHub publik yang cocok.
 - Video yang memerlukan login bergantung pada kompatibilitas versi yt-dlp serta perubahan keamanan browser/platform.
 - Belum ada playlist/batch job, speaker diarization, word-level subtitle editing, atau auto-update runtime/model.
-- Build macOS/Linux sudah tersedia melalui script native dan CI. macOS memakai ad-hoc signing tetapi belum dinotarize; signing Windows/Linux dan QA lintas distro/hardware belum selesai pada 0.2.4.
+- Skrip native dan CI membangun paket macOS dan Linux. macOS memakai penandatanganan ad-hoc. Penandatanganan per platform, notarisasi, dan pengujian lintas distro serta perangkat masih terbatas.
 - Bootstrap macOS/Linux membangun FFmpeg statik dari source archive yang dipin; distribusi ke mesin bersih tetap membutuhkan QA dependency dan lisensi per platform.
 
 ## Lisensi

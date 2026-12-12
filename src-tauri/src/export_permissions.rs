@@ -87,7 +87,7 @@ mod linux {
         }
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
-            Some(61 | 95) => Ok(()),
+            Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(()),
             _ => Err(error),
         }
     }
@@ -108,7 +108,7 @@ mod linux {
         if count < 0 {
             let error = io::Error::last_os_error();
             return match error.raw_os_error() {
-                Some(61 | 95) => Ok(None), // ENODATA / EOPNOTSUPP: no POSIX access ACL.
+                Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(None),
                 _ => Err(error),
             };
         }

@@ -8,7 +8,7 @@ use std::{
 };
 use tauri::AppHandle;
 
-use super::{run_output_limited, validate_media_duration};
+use super::validate_media_duration;
 
 const MAX_PROBE_BYTES: usize = 32 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45);
@@ -204,20 +204,21 @@ fn probe_audio(
     for recovering in [false, true] {
         let mut command = Command::new(ffmpeg);
         super::local::configure_decode(&mut command, recovering);
+        command.args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostats",
+            "-progress",
+            "pipe:1",
+        ]);
+        super::local::add_media_input(&mut command, media);
+        if !allow_recovery {
+            // Measure decoded samples, not the timestamp after a missing segment.
+            command.args(["-af", "asetpts=N/SR/TB"]);
+        }
         command
-            .args([
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostats",
-                "-progress",
-                "pipe:1",
-                "-protocol_whitelist",
-                "file",
-                "-i",
-            ])
-            .arg(media)
             .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-t"])
             .arg((crate::transcription::MAX_MEDIA_DURATION_SECONDS + 1.0).to_string())
             .args(["-f", "null", "-"]);
@@ -285,6 +286,7 @@ fn recover_with_tools(
         "pemeriksaan durasi media",
     )?;
     let mut command = Command::new(yt_dlp);
+    super::configure_yt_dlp_ffmpeg(&mut command, ffmpeg);
     command
         .args(super::YT_DLP_EXTRACTOR_ARGS)
         .args([
@@ -306,24 +308,49 @@ fn recover_with_tools(
         .args(["-f", "bestaudio/best", "-o", "-"])
         .args(runtime_args)
         .args(cookies)
-        .arg(url);
-    // stdout is streamed by the existing process owner/watchdog into a bounded
-    // buffer. It aborts immediately at the cap even if Content-Length is absent.
-    let output = run_output_limited(
-        command,
-        active_pid,
+        .args(super::media_url_args(url));
+    checked_probe_download(command, &directory.0, ffmpeg, active_pid, cancelled)
+}
+
+pub(crate) fn checked_probe_download(
+    mut command: Command,
+    directory: &Path,
+    ffmpeg: &Path,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<f64, String> {
+    use crate::process::{ActiveProcessGuard, OutputEvent, OutputStream};
+    let mut audio = Vec::new();
+    let mut active = None;
+    let status = crate::transcription::run_checked_download(
+        directory,
+        &mut command,
+        Some(DOWNLOAD_TIMEOUT),
         cancelled,
-        MAX_PROBE_BYTES,
-        DOWNLOAD_TIMEOUT,
+        |pid| {
+            active = Some(ActiveProcessGuard::new(active_pid, pid)?);
+            Ok(())
+        },
+        |event| {
+            if let OutputEvent::Data(OutputStream::Stdout, bytes) = event {
+                if bytes.len() > MAX_PROBE_BYTES - audio.len() {
+                    return Err("Probe audio publik melebihi batas 32 MiB.".into());
+                }
+                audio.extend_from_slice(bytes);
+            }
+            Ok(())
+        },
     )?;
-    if !output.status.success() || output.stdout.is_empty() {
+    drop(active);
+    if !status.success() || audio.is_empty() {
         return Err("Probe audio publik gagal atau melebihi batas 32 MiB/45 detik. Coba cookies platform jika akses dibatasi.".into());
     }
     crate::io_cancel::check(cancelled)?;
-    let media = directory.0.join("media");
-    fs::write(&media, output.stdout)
-        .map_err(|error| format!("Gagal menulis media probe: {error}"))?;
-    probe_duration(ffmpeg, &media, active_pid, cancelled, QUICK_PROBE_TIMEOUT)
+    let media = directory.join("media");
+    fs::write(&media, audio).map_err(|error| format!("Gagal menulis media probe: {error}"))?;
+    let duration = probe_duration(ffmpeg, &media, active_pid, cancelled, QUICK_PROBE_TIMEOUT)?;
+    crate::transcription::verify_hls_coverage(directory, duration)?;
+    Ok(duration)
 }
 
 #[cfg(test)]
@@ -511,9 +538,14 @@ mod tests {
                 }))
                 .arg("--load-info-json")
                 .arg(&path);
-            let result =
-                run_output_limited(command, &tracker, &token, 4096, Duration::from_secs(5))
-                    .unwrap();
+            let result = super::super::run_output_limited(
+                command,
+                &tracker,
+                &token,
+                4096,
+                Duration::from_secs(5),
+            )
+            .unwrap();
             assert!(
                 result.status.success(),
                 "fixture CLI rejected filter syntax"

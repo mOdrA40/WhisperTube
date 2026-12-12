@@ -10,6 +10,8 @@ import { checkTestPrerequisites } from "./test-prerequisites.mjs";
 // Also validate when Vitest is invoked directly instead of through npm.
 beforeAll(() => checkTestPrerequisites());
 
+const POWERSHELL_TIMEOUT_MS = 20_000;
+
 test("missing PowerShell gives an actionable prerequisite error instead of silently skipping tests", () => {
   assert.throws(() => checkTestPrerequisites("win32", () => ({
     error: Object.assign(new Error("spawnSync pwsh ENOENT"), { code: "ENOENT" }),
@@ -60,7 +62,7 @@ function fixture(run) {
 function powershell(root, source, executable = "pwsh") {
   const result = spawnSync(executable, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
     Buffer.from("$ErrorActionPreference = 'Stop'\n" + source, "utf16le").toString("base64")], {
-    cwd: root, encoding: "utf8", timeout: 20_000,
+    cwd: root, encoding: "utf8", timeout: POWERSHELL_TIMEOUT_MS,
   });
   assert.ifError(result.error);
   return { code: result.status, output: result.stdout + result.stderr };
@@ -130,7 +132,7 @@ try {
   assert.notEqual(expected, original);
   assert.equal(readFileSync(path, "utf8"), expected);
   assert.deepEqual(readdirSync(directory), ["accelerators.rs"]);
-}));
+}), 2 * POWERSHELL_TIMEOUT_MS + 5_000);
 
 test.skipIf(process.platform !== "win32")("cross-release Apply fails before any request or write", () => fixture((root) => {
   const path = join(root, "src-tauri/src/accelerators.rs");
@@ -179,11 +181,9 @@ test.skipIf(process.platform !== "win32")("read-only synchronization never chang
 }));
 
 function writeWindowsBuildFixture(root) {
-  for (const path of ["yt-dlp.exe", "ffmpeg.exe", "cpu/whisper-cli.exe", "cpu/whisper.dll"]) {
-    const file = join(root, "src-tauri/runtime/windows", path);
-    mkdirSync(resolve(file, ".."), { recursive: true });
-    writeFileSync(file, "");
-  }
+  const cli = join(root, "node_modules/@tauri-apps/cli/tauri.js");
+  mkdirSync(resolve(cli, ".."), { recursive: true });
+  writeFileSync(cli, "");
 }
 
 test.skipIf(process.platform !== "win32")("Windows updater build forwards a key path and restores the caller environment", () => fixture((root) => {

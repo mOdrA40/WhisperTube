@@ -3,7 +3,7 @@ use tauri::{AppHandle, Manager, Runtime};
 #[cfg(not(windows))]
 use tauri_plugin_notification::NotificationExt;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 #[derive(Clone, Deserialize)]
 pub struct NotificationCopy {
@@ -16,6 +16,7 @@ pub struct NotificationCopy {
 pub struct TranscriptionNotifications {
     success: NotificationCopy,
     completed_with_note: NotificationCopy,
+    cleanup_pending: Option<NotificationCopy>,
     failed: NotificationCopy,
     cancelled: NotificationCopy,
 }
@@ -24,6 +25,7 @@ pub struct TranscriptionNotifications {
 enum Outcome {
     Success,
     CompletedWithNote,
+    CleanupPending,
     Failed,
     Cancelled,
 }
@@ -33,6 +35,10 @@ impl TranscriptionNotifications {
         match status {
             Outcome::Success => &self.success,
             Outcome::CompletedWithNote => &self.completed_with_note,
+            Outcome::CleanupPending => self
+                .cleanup_pending
+                .as_ref()
+                .unwrap_or(&self.completed_with_note),
             Outcome::Failed => &self.failed,
             Outcome::Cancelled => &self.cancelled,
         }
@@ -59,20 +65,20 @@ pub fn finish<R: Runtime>(
     notifications: Option<&TranscriptionNotifications>,
     legacy_message: Option<&str>,
 ) -> Result<crate::types::TranscriptResult, String> {
-    let status = outcome(
-        &result,
-        cancellation_requested,
-        result
-            .as_ref()
-            .is_ok_and(|result| result.source_duration.is_some() || result.audio_recovered),
-    );
+    let status = transcription_outcome(&result, cancellation_requested);
     let legacy = legacy_message.map(|body| NotificationCopy {
         title: "WhisperTube".into(),
         body: body.into(),
     });
     let copy = match notifications {
         Some(copy) => Some(copy.for_outcome(&status)),
-        None if matches!(status, Outcome::Success | Outcome::CompletedWithNote) => legacy.as_ref(),
+        None if matches!(
+            status,
+            Outcome::Success | Outcome::CompletedWithNote | Outcome::CleanupPending
+        ) =>
+        {
+            legacy.as_ref()
+        }
         None => None,
     };
     complete(
@@ -102,6 +108,25 @@ pub fn finish<R: Runtime>(
                     .map_err(|error| error.to_string())
             }
         },
+    )
+}
+
+fn transcription_outcome(
+    result: &Result<crate::types::TranscriptResult, String>,
+    cancelled: bool,
+) -> Outcome {
+    if result
+        .as_ref()
+        .is_ok_and(|result| result.audio_cleanup_pending)
+    {
+        return Outcome::CleanupPending;
+    }
+    outcome(
+        result,
+        cancelled,
+        result
+            .as_ref()
+            .is_ok_and(|result| result.source_duration.is_some() || result.audio_recovered),
     )
 }
 
@@ -197,6 +222,7 @@ mod tests {
             "cancelled": { "title": "Cancelled", "body": "Stopped" }
         }))
         .unwrap();
+        assert_eq!(packet.for_outcome(&Outcome::CleanupPending).title, "Note");
         for (status, title, body) in [
             (Outcome::Success, "Done", "Ready"),
             (Outcome::CompletedWithNote, "Note", "Check coverage"),
@@ -209,13 +235,67 @@ mod tests {
     }
 
     #[test]
+    fn retained_wav_warning_reaches_background_notifications() {
+        let mut result: crate::types::TranscriptResult =
+            serde_json::from_value(serde_json::json!({
+                "historyId": 1, "title":"", "channel":"", "language":"en", "duration": 6.0,
+                "model":"base", "backend":"cpu", "segments":[], "text":"",
+                "txtPath":"", "srtPath":"", "vttPath":""
+            }))
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let wav = root.path().join("audio.wav");
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .share_mode(0)
+                .open(&wav)
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        std::fs::create_dir(&wav).unwrap();
+        result.audio_cleanup_pending = crate::transcription::audio_cleanup_pending(&wav);
+        assert!(wav.exists());
+        #[cfg(windows)]
+        drop(lock);
+        let status = transcription_outcome(&Ok(result), false);
+        assert_eq!(status, Outcome::CleanupPending);
+        let packet = TranscriptionNotifications {
+            success: copy(),
+            completed_with_note: copy(),
+            failed: copy(),
+            cancelled: copy(),
+            cleanup_pending: Some(NotificationCopy {
+                title: "Cleanup".into(),
+                body: "Audio remains".into(),
+            }),
+        };
+        let sent = Cell::new(false);
+        complete(
+            Ok::<_, ()>(()),
+            Some(packet.for_outcome(&status)),
+            || Ok(false),
+            |title, body| {
+                assert_eq!((title, body), ("Cleanup", "Audio remains"));
+                sent.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(sent.get());
+    }
+
+    #[test]
     fn cancelled_preflight_and_worker_panic_keep_reservation_until_finalization() {
         use crate::state::{AppState, JobGuard, OperationGuard, OperationState};
         let state = AppState::default();
         for cancelled in [false, true] {
-            let guard = JobGuard::reserve(&state).unwrap();
+            let guard = JobGuard::reserve(&state, None).unwrap();
             if cancelled {
-                OperationGuard::request_cancel(&state).unwrap();
+                OperationGuard::request_cancel(&state, None).unwrap();
             }
             let result = run_worker::<()>(|| {
                 guard.mark_running()?;
@@ -229,14 +309,14 @@ mod tests {
                     Outcome::Failed
                 }
             );
-            assert!(JobGuard::reserve(&state).is_err());
+            assert!(JobGuard::reserve(&state, None).is_err());
             assert_eq!(
                 complete(
                     result.clone(),
                     Some(&copy()),
                     || Ok(false),
                     |_, _| {
-                        assert!(JobGuard::reserve(&state).is_err());
+                        assert!(JobGuard::reserve(&state, None).is_err());
                         Ok(())
                     }
                 ),
@@ -252,7 +332,7 @@ mod tests {
         use crate::state::{AppState, JobGuard, OperationState};
         use std::sync::{mpsc, Arc};
         let state = Arc::new(AppState::default());
-        let guard = JobGuard::reserve(&state).unwrap();
+        let guard = JobGuard::reserve(&state, None).unwrap();
         let (release, wait) = mpsc::channel();
         let (finished, done) = mpsc::channel();
         let worker_state = state.clone();
@@ -267,7 +347,7 @@ mod tests {
                 Some(&copy()),
                 || Ok(false),
                 |_, _| {
-                    assert!(JobGuard::reserve(&worker_state).is_err());
+                    assert!(JobGuard::reserve(&worker_state, None).is_err());
                     Ok(())
                 },
             )
@@ -276,7 +356,7 @@ mod tests {
             finished.send(()).unwrap();
         });
         drop(worker);
-        assert!(JobGuard::reserve(&state).is_err());
+        assert!(JobGuard::reserve(&state, None).is_err());
         release.send(()).unwrap();
         done.recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();

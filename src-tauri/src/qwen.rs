@@ -8,6 +8,7 @@ pub use runtime::{
     advertised_backends, ensure_runtime, installed, library_path, snapshot, supported_backends,
 };
 pub use worker::worker_entry;
+pub(crate) use worker::{WORKER_BACKEND_FAILURE, WORKER_OUT_OF_MEMORY};
 
 pub const MODEL_ID: &str = "qwen3-asr-1.7b-q8_0";
 pub const MODEL_FILE: &str = "Qwen3-ASR-1.7B-Q8_0.gguf";

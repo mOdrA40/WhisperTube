@@ -6,7 +6,7 @@
 .section-heading p { font-size: 13px; color: var(--secondary); line-height: 1.5; margin-top: 6px; }
 .history-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .history-list { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; }
-.history-item { display: grid; grid-template-columns: 20px minmax(0, 1fr) 34px 34px; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid var(--separator); }
+.history-item { display: grid; grid-template-columns: 20px minmax(0, 1fr) 34px 34px; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid var(--separator); content-visibility: auto; contain-intrinsic-block-size: auto 46px; }
 .history-item:last-child { border-bottom: 0; }
 /* Keep selection inside each row, including when the entire list is selected. */
 .history-item.selected { background: color-mix(in srgb, var(--accent) 9%, var(--surface)); box-shadow: inset 2px 0 var(--accent); border-bottom-color: transparent; border-radius: var(--radius-control); }

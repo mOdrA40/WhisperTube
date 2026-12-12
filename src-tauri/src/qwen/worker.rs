@@ -10,6 +10,52 @@ use std::{
 use super::WorkerOutput;
 use crate::types::Segment;
 
+// Status codes from transcribe.h v0.4.1.
+const TRANSCRIBE_ERR_OOM: i32 = 7;
+const TRANSCRIBE_ERR_BACKEND: i32 = 8;
+pub(crate) const WORKER_BACKEND_FAILURE: i32 = 2;
+pub(crate) const WORKER_OUT_OF_MEMORY: i32 = 3;
+
+#[derive(Debug)]
+struct WorkerError {
+    message: String,
+    exit_code: i32,
+}
+
+impl From<String> for WorkerError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            exit_code: 1,
+        }
+    }
+}
+
+impl From<&str> for WorkerError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+fn check_status(
+    status: i32,
+    status_text: impl FnOnce(i32) -> Result<String, String>,
+) -> Result<(), WorkerError> {
+    if status == 0 {
+        return Ok(());
+    }
+    let text = status_text(status)?;
+    let exit_code = match status {
+        TRANSCRIBE_ERR_BACKEND => WORKER_BACKEND_FAILURE,
+        TRANSCRIBE_ERR_OOM => WORKER_OUT_OF_MEMORY,
+        _ => 1,
+    };
+    Err(WorkerError {
+        message: format!("Qwen: {text} ({status})"),
+        exit_code,
+    })
+}
+
 // Enum values and field order are from the pinned public header. Before any
 // initializer writes into these structs, compare both sizeof and alignof with
 // the library. All pointer fields are borrowed only during synchronous calls.
@@ -153,7 +199,7 @@ fn read_pcm(path: &Path) -> Result<Vec<f32>, String> {
         .collect())
 }
 
-fn run(args: &[std::ffi::OsString]) -> Result<(), String> {
+fn run(args: &[std::ffi::OsString]) -> Result<(), WorkerError> {
     if args.len() != 6 {
         return Err("Argumen worker Qwen tidak lengkap.".into());
     }
@@ -202,7 +248,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<(), String> {
             (15, size_of::<BackendParams>(), align_of::<BackendParams>()),
         ] {
             if abi_size(id) != size || abi_align(id) != align {
-                return Err(format!("Layout ABI Qwen tidak cocok: {id}."));
+                return Err(format!("Layout ABI Qwen tidak cocok: {id}.").into());
             }
         }
         let init_backend = symbol!(
@@ -275,16 +321,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<(), String> {
             "transcribe_status_string",
             unsafe extern "C" fn(i32) -> *const c_char
         );
-        let check = |status| -> Result<(), String> {
-            if status == 0 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "Qwen: {} ({status})",
-                    owned_string(status_text(status))?
-                ))
-            }
-        };
+        let check = |status| check_status(status, |status| owned_string(status_text(status)));
         let dir = cstring(
             library
                 .parent()
@@ -306,7 +343,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<(), String> {
             return Err("Qwen mengembalikan model kosong.".into());
         }
         // Always release session before model, including every error path.
-        let result = (|| -> Result<WorkerOutput, String> {
+        let result = (|| -> Result<WorkerOutput, WorkerError> {
             attest_backend(backend, &owned_string(resolved(model))?)?;
             let mut sp = SessionParams::default();
             session_init(&mut sp);
@@ -319,7 +356,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<(), String> {
             if session.is_null() {
                 return Err("Session Qwen kosong.".into());
             }
-            let output = (|| -> Result<WorkerOutput, String> {
+            let output = (|| -> Result<WorkerOutput, WorkerError> {
                 let mut rp = RunParams::default();
                 run_init(&mut rp);
                 if language != "auto" {
@@ -410,14 +447,31 @@ pub fn worker_entry() -> bool {
         return false;
     }
     if let Err(error) = run(&args.collect::<Vec<_>>()) {
-        eprintln!("{error}");
-        std::process::exit(1);
+        eprintln!("{}", error.message);
+        std::process::exit(error.exit_code);
     }
     true
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_reports_pinned_backend_and_allocation_statuses_separately() {
+        assert!(
+            super::check_status(0, |_| panic!("successful status needs no diagnostic")).is_ok()
+        );
+        for (status, message, exit_code) in [
+            (3, "file not found", 1),
+            (4, "gguf load error", 1),
+            (7, "out of memory", super::WORKER_OUT_OF_MEMORY),
+            (8, "backend error", super::WORKER_BACKEND_FAILURE),
+        ] {
+            let error = super::check_status(status, |_| Ok(message.into())).unwrap_err();
+            assert_eq!(error.message, format!("Qwen: {message} ({status})"));
+            assert_eq!(error.exit_code, exit_code);
+        }
+    }
+
     #[test]
     fn chunks_keep_all_audio_and_prefer_quiet_boundaries() {
         let mut pcm = vec![0.5; 44 * 16000];

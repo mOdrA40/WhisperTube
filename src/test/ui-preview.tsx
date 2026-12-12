@@ -137,7 +137,7 @@ function Fixture() {
             { kind: "vtt", path: "C:/fixture/transcript.vtt", bytes: null, available: false, pendingDeletion: false },
           ];
         }} onRevealFile={async () => undefined} onTabChange={setTab} />}
-      {tab === "settings" && <SettingsPage cookiesPath={cookiesPath} system={system} models={models} modelDownloadBlockReasons={{}}
+      {tab === "settings" && <SettingsPage cookiesPath={cookiesPath} system={system} models={models}
         busy={modelDownloading || updateStatus === "installing"} resettingData={false} historyTotalCount={12}
         downloadingModel={modelDownloading ? { [modelId]: { id: modelId, downloadedBytes: 120000000, totalBytes: 547000000, percent: 22, bytesPerSecond: 3000000 } } : {}} accelerators={system.accelerators}
         installingCuda={false} cudaDownloadPercent={0} installingAccelerator={null} acceleratorDownloadPercent={0}

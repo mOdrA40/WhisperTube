@@ -2,7 +2,75 @@
 mod build_support;
 
 #[test]
-fn unix_ffmpeg_build_receipt_requires_current_version_and_matching_binary() {
+fn native_release_checks_the_whisper_revision_inventory_and_bytes() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let executable = root.path().join("whisper-cli");
+    let receipt = root.path().join(".whisper-pin");
+    let bytes = b"approved Whisper fixture";
+    let pin = serde_json::json!({"unixSourceRevision": "current"});
+    let record = |revision| {
+        serde_json::json!({
+            "revision": revision,
+            "files": {"whisper-cli": format!("{:x}", Sha256::digest(bytes))}
+        })
+        .to_string()
+    };
+    std::fs::write(&executable, bytes).unwrap();
+    std::fs::write(&receipt, record("old")).unwrap();
+    assert!(build_support::verify_whisper_runtime(root.path(), &pin, false).is_err());
+    std::fs::write(&receipt, record("current")).unwrap();
+    build_support::verify_whisper_runtime(root.path(), &pin, false).unwrap();
+    let extra = root.path().join("untracked-library");
+    std::fs::write(&extra, bytes).unwrap();
+    assert!(build_support::verify_whisper_runtime(root.path(), &pin, false).is_err());
+    std::fs::remove_file(extra).unwrap();
+    std::fs::write(&executable, b"modified").unwrap();
+    assert!(build_support::verify_whisper_runtime(root.path(), &pin, false).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn native_release_rejects_invalid_and_unsigned_windows_redistributables() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let executable = b"approved Whisper fixture";
+    std::fs::write(root.path().join("whisper-cli.exe"), executable).unwrap();
+    let mut pin: serde_json::Value =
+        serde_json::from_str(include_str!("../runtime-pins.json")).unwrap();
+    let pin = &mut pin["whisper"];
+    pin["windowsCpuFiles"] = serde_json::json!({
+        "whisper-cli.exe": format!("{:x}", Sha256::digest(executable))
+    });
+    let directory = root.path();
+    let sidecars = pin["windowsCpuRedistributable"].as_array().unwrap();
+    for name in sidecars {
+        std::fs::write(directory.join(name.as_str().unwrap()), b"not a DLL").unwrap();
+    }
+    let verify = || build_support::verify_whisper_runtime(directory, pin, true);
+    let error = verify().unwrap_err();
+    assert!(error.to_string().contains("DLL Windows x64"), "{error}");
+
+    // A PE-shaped fixture passes header checks while remaining unsigned.
+    let mut unsigned = [0; 512];
+    unsigned[..2].copy_from_slice(b"MZ");
+    unsigned[60..64].copy_from_slice(&128u32.to_le_bytes());
+    unsigned[128..132].copy_from_slice(b"PE\0\0");
+    unsigned[132..134].copy_from_slice(&0x8664u16.to_le_bytes());
+    unsigned[150..152].copy_from_slice(&0x2000u16.to_le_bytes());
+    unsigned[152..154].copy_from_slice(&0x20bu16.to_le_bytes());
+    for name in sidecars {
+        std::fs::write(directory.join(name.as_str().unwrap()), unsigned).unwrap();
+    }
+    let error = verify().unwrap_err();
+    assert!(
+        error.to_string().contains("Tanda tangan Microsoft"),
+        "{error}"
+    );
+}
+
+#[test]
+fn unix_ffmpeg_build_receipt_requires_the_platform_profile_and_matching_binary() {
     use sha2::{Digest, Sha256};
     let root = tempfile::tempdir().unwrap();
     let executable = root.path().join("ffmpeg");
@@ -10,12 +78,19 @@ fn unix_ffmpeg_build_receipt_requires_current_version_and_matching_binary() {
     let bytes = b"verified FFmpeg fixture";
     let digest = format!("{:x}", Sha256::digest(bytes));
     std::fs::write(&executable, bytes).unwrap();
-    std::fs::write(&receipt, format!("9.0.1 {digest}")).unwrap();
-    assert!(build_support::verify_ffmpeg_receipt(&executable, &receipt, "9.0.2").is_err());
+    let verify =
+        |profile| build_support::verify_ffmpeg_receipt(&executable, &receipt, "9.0.2", profile);
+    std::fs::write(&receipt, format!("9.0.1 {digest} https")).unwrap();
+    assert!(verify("https").is_err());
     std::fs::write(&receipt, format!("9.0.2 {digest}")).unwrap();
-    build_support::verify_ffmpeg_receipt(&executable, &receipt, "9.0.2").unwrap();
+    assert!(verify("https").is_err());
+    std::fs::write(&receipt, format!("9.0.2 {digest} https")).unwrap();
+    verify("https").unwrap();
+    assert!(verify("https-tls13").is_err());
+    std::fs::write(&receipt, format!("9.0.2 {digest} https-tls13")).unwrap();
+    verify("https-tls13").unwrap();
     std::fs::write(&executable, b"changed FFmpeg fixture").unwrap();
-    assert!(build_support::verify_ffmpeg_receipt(&executable, &receipt, "9.0.2").is_err());
+    assert!(verify("https-tls13").is_err());
 }
 
 #[test]

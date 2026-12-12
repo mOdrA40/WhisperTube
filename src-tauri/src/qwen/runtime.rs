@@ -188,22 +188,30 @@ pub async fn ensure_runtime(
     operation_id: Option<&str>,
 ) -> Result<(), String> {
     let (tuple, sha) = artifact()?;
-    let library = library_path(app)?;
-    if crate::paths::is_regular_file(&library) {
-        let app = app.clone();
-        let token = cancelled.clone();
-        let verified = tokio::task::spawn_blocking(move || snapshot(&app, &token).map(|_| ()))
-            .await
-            .map_err(|e| format!("Verifikasi runtime Qwen: {e}"))?;
-        if verified.is_ok() {
-            return Ok(());
+    let worker_app = app.clone();
+    let token = cancelled.clone();
+    let (parent, library, ready) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        crate::io_cancel::check(&token)?;
+        let parent = crate::paths::user_runtime_dir(&worker_app)?;
+        let library = parent.join(VERSION).join(library_name());
+        let mut ready = false;
+        if crate::paths::is_regular_file(&library) {
+            match crate::runtime_snapshot::RuntimeSnapshot::capture(&library, Some(VERSION), &token)
+            {
+                Ok(_) => ready = true,
+                Err(error) => {
+                    crate::io_cancel::check(&token)?;
+                    eprintln!("WhisperTube will replace invalid Qwen runtime: {error}");
+                }
+            }
         }
-        crate::io_cancel::check(&cancelled)?;
-        if let Err(error) = verified {
-            eprintln!("WhisperTube will replace invalid Qwen runtime: {error}");
-        }
+        Ok((parent, library, ready))
+    })
+    .await
+    .map_err(|e| format!("Verifikasi runtime Qwen: {e}"))??;
+    if ready {
+        return Ok(());
     }
-    let parent = crate::paths::user_runtime_dir(app)?;
     let staging = parent.join(format!(".qwen-staging-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir(&staging)
         .await

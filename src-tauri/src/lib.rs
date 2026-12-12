@@ -50,6 +50,7 @@ fn stop_active_work(app: &tauri::AppHandle) {
     state.model_cancelled.store(true, Ordering::SeqCst);
     state.runtime_cancelled.store(true, Ordering::SeqCst);
     state.inspect_cancelled.store(true, Ordering::SeqCst);
+    state.app_update_cancelled.store(true, Ordering::SeqCst);
     process::shutdown();
 }
 
@@ -148,12 +149,13 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building WhisperTube")
-        .run(|app, event| {
-            if matches!(
-                event,
-                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
-            ) {
-                stop_active_work(app);
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } if background_tray::holds_critical_operation(&app.state::<state::AppState>()) => {
+                api.prevent_exit();
             }
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => stop_active_work(app),
+            _ => {}
         });
 }

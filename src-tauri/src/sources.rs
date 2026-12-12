@@ -10,7 +10,7 @@ use std::{
     },
     time::{Duration, SystemTime},
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use url::Url;
 
 use crate::{
@@ -22,6 +22,8 @@ use crate::{
 
 mod duration_probe;
 pub(crate) mod local;
+#[cfg(test)]
+pub(crate) use duration_probe::checked_probe_download;
 #[cfg(test)]
 pub(crate) use duration_probe::probe_import_duration;
 pub(crate) use duration_probe::probe_local_duration;
@@ -151,6 +153,9 @@ const METADATA_PRINT_TEMPLATE: &str = concat!(
     r#""duration":%(duration|0)j,"is_live":%(is_live|false)j,"#,
     r#""live_status":%(live_status|null)j,"thumbnail":%(thumbnail|null)j,"#,
     r#""webpage_url":%(webpage_url|null)j,"availability":%(availability|null)j,"#,
+    r#""language":%(language|null)j,"acodec":%(acodec|null)j,"vcodec":%(vcodec|null)j,"#,
+    r#""abr":%(abr|null)j,"asr":%(asr|null)j,"audio_channels":%(audio_channels|null)j,"#,
+    r#""quality":%(quality|null)j,"language_preference":%(language_preference|null)j,"#,
     r#""extractor_key":%(extractor_key|null)j,"extractor":%(extractor|null)j}"#,
 );
 const MAX_MEDIA_URL_BYTES: usize = 8 * 1024;
@@ -533,6 +538,101 @@ pub(crate) fn is_youtube_url(raw: &str) -> bool {
         })
 }
 
+pub(crate) fn configure_yt_dlp_ffmpeg(command: &mut Command, bundled: &Path) {
+    command.arg("--ffmpeg-location").arg(bundled);
+    #[cfg(target_os = "linux")]
+    if let Some(bundle) =
+        linux_ffmpeg_ca_bundle(std::env::var_os("SSL_CERT_FILE").is_some(), Path::is_file)
+    {
+        command.env("SSL_CERT_FILE", bundle);
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("SSL_CERT_FILE").is_none() {
+        // The bundled OpenSSL has Homebrew's build-time CA path. Clean Macs
+        // provide their CA bundle here, and explicit trust settings still win.
+        command.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_ffmpeg_ca_bundle(
+    has_override: bool,
+    mut is_file: impl FnMut(&Path) -> bool,
+) -> Option<&'static Path> {
+    if has_override {
+        return None;
+    }
+    // The statically linked OpenSSL can have a different CA path than the host.
+    [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ]
+    .into_iter()
+    .map(Path::new)
+    .find(|path| is_file(path))
+}
+
+pub(crate) const AUDIO_FORMAT: &str = "bestaudio/best";
+
+pub(crate) struct YouTubeAudio {
+    pub(crate) id: String,
+    pub(crate) selector: String,
+}
+
+impl YouTubeAudio {
+    // Compare against the actual best audio track, not the user's Whisper
+    // language. Two different dubs can have identical language_preference.
+    pub(crate) fn inspected(value: &Value) -> Option<Self> {
+        if value["extractor_key"] != "Youtube" || value["vcodec"] != "none" {
+            return None;
+        }
+        let token = |key: &str| {
+            value[key].as_str().filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+        };
+        let id = token("id")?;
+        let language = token("language")?;
+        let codec = token("acodec")?;
+        if matches!(language, "und" | "unknown") || codec == "none" {
+            return None;
+        }
+        let mut filters = format!("[language={language}][acodec={codec}][preference>=?0]");
+        for field in [
+            "quality",
+            "abr",
+            "asr",
+            "audio_channels",
+            "language_preference",
+        ] {
+            let number = value[field].as_f64()?;
+            // yt-dlp uses -1 for unranked tracks and accepts only nonnegative
+            // numeric filter operands. Exact language matching still applies.
+            if field == "language_preference" && number == -1.0 {
+                continue;
+            }
+            if !(0.0..=1_000_000.0).contains(&number)
+                || (number == 0.0 && matches!(field, "abr" | "asr" | "audio_channels"))
+            {
+                return None;
+            }
+            filters.push_str(&format!("[{field}>={number}]"));
+        }
+        Some(Self {
+            id: id.to_owned(),
+            // An unconstrained fallback may select the same unsuitable HTTPS
+            // track again even though the inspected DASH track still exists.
+            selector: format!("bestaudio[protocol=https]{filters}/bestaudio{filters}/bestaudio[language={language}]/{AUDIO_FORMAT}"),
+        })
+    }
+}
+
 pub(crate) const YT_DLP_EXTRACTOR_ARGS: [&str; 4] = [
     "--ignore-config",
     "--no-plugin-dirs",
@@ -555,7 +655,9 @@ pub(crate) fn download_media_filter(url: &str) -> String {
     } else {
         " & live_status !=? post_live"
     };
-    format!("!is_live & live_status !=? is_live & live_status !=? is_upcoming{processing_filter} & duration <={optional} {}", MAX_MEDIA_DURATION_SECONDS as u64)
+    let selection = x_video_selection(url)
+        .map_or_else(String::new, |(_, n)| format!(" & playlist_index = {n}"));
+    format!("!is_live & live_status !=? is_live & live_status !=? is_upcoming{processing_filter} & duration <={optional} {}{selection}", MAX_MEDIA_DURATION_SECONDS as u64)
 }
 
 pub(crate) fn inspected_duration(
@@ -680,7 +782,38 @@ fn safe_thumbnail(value: &Value) -> Option<String> {
     Some(parsed.to_string())
 }
 
+// A quoted post can expose playlist entries without /video/N attachments.
+// Keep the explicit selection in the job identity, never send it to X.
+fn x_video_selection(raw: &str) -> Option<(String, u32)> {
+    let mut url = Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    if !host_matches(host, "x.com") && !host_matches(host, "twitter.com") {
+        return None;
+    }
+    let (_, id) = url.path().trim_end_matches('/').rsplit_once("/status/")?;
+    let index = url.fragment()?.strip_prefix("video=")?;
+    if id.is_empty()
+        || !id.bytes().all(|b| b.is_ascii_digit())
+        || !index.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let index = index.parse::<u32>().ok().filter(|n| *n > 0)?;
+    url.set_fragment(None);
+    Some((url.into(), index))
+}
+
+pub(crate) fn media_url_args(raw: &str) -> Vec<String> {
+    match x_video_selection(raw) {
+        Some((url, index)) => vec!["--playlist-items".into(), index.to_string(), url],
+        None => vec![raw.into()],
+    }
+}
+
 fn safe_webpage_url(value: &Value, safe_url: &str) -> String {
+    if x_video_selection(safe_url).is_some() {
+        return safe_url.to_owned();
+    }
     let candidate = value.get("webpage_url").and_then(Value::as_str);
     candidate
         .filter(|candidate| candidate.len() <= MAX_MEDIA_URL_BYTES)
@@ -993,6 +1126,8 @@ fn is_unavailable_error(normalized: &str) -> bool {
             "geoblocked",
             "drm",
             "no video formats",
+            "no video could be found in this tweet",
+            "this broadcast is no longer available",
         ],
     )
 }
@@ -1105,24 +1240,42 @@ fn metadata_error_prefix(safe_url: &str, error: &str) -> &'static str {
     }
 }
 
+fn parse_media_metadata(bytes: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        // --no-playlist still emits one record per video for a multi-video
+        // tweet. Never silently transcribe only the first attachment.
+        let mut records = serde_json::Deserializer::from_slice(bytes).into_iter::<Value>();
+        let mut twitter_videos = 0;
+        if records.all(|record| {
+            twitter_videos += 1;
+            record.is_ok_and(|item| item["extractor_key"] == "Twitter")
+        }) && twitter_videos > 1 {
+            return "media_source_x_multiple:Postingan X berisi beberapa video. Tambahkan #video=2 di akhir URL postingan untuk memilih video kedua.".into();
+        }
+        format!("{SOURCE_METADATA_ERROR_PREFIX}Output metadata yt-dlp tidak valid: {error}")
+    })
+}
+
 pub async fn inspect_media(
     app: AppHandle,
     url: String,
     cookies_path: Option<String>,
     active_pid: Arc<Mutex<Option<u32>>>,
     cancelled: Arc<AtomicBool>,
+    operation: crate::state::OperationGuard,
 ) -> Result<VideoMetadata, String> {
-    let url =
-        validated_media_url(&url).map_err(|error| format!("{SOURCE_INPUT_ERROR_PREFIX}{error}"))?;
-    let yt_dlp = tool_path(&app, "yt-dlp")?;
-    if !is_regular_file(&yt_dlp) {
-        return Err(format!(
-            "{SOURCE_RUNTIME_ERROR_PREFIX}yt-dlp belum terpasang. Pasang ulang WhisperTube atau gunakan script setup sesuai platform jika menjalankan dari source."
-        ));
-    }
     tokio::task::spawn_blocking(move || {
+        let _operation = operation;
         if cancelled.load(Ordering::SeqCst) {
             return Err("Pemeriksaan metadata dibatalkan.".into());
+        }
+        let url = validated_media_url(&url)
+            .map_err(|error| format!("{SOURCE_INPUT_ERROR_PREFIX}{error}"))?;
+        let yt_dlp = tool_path(&app, "yt-dlp")?;
+        if !is_regular_file(&yt_dlp) {
+            return Err(format!(
+                "{SOURCE_RUNTIME_ERROR_PREFIX}yt-dlp belum terpasang. Pasang ulang WhisperTube atau gunakan script setup sesuai platform jika menjalankan dari source."
+            ));
         }
         let cookie_jar = CookieJar::prepare(&app, cookies_path.as_deref(), &cancelled)
             .map_err(|error| {
@@ -1140,6 +1293,9 @@ pub async fn inspect_media(
                 attempt += 1;
                 let mut command = Command::new(&yt_dlp);
                 command.args(YT_DLP_EXTRACTOR_ARGS);
+                if is_youtube_url(&safe_url) {
+                    command.args(["-f", AUDIO_FORMAT]);
+                }
                 command.args([
                     "--print",
                     METADATA_PRINT_TEMPLATE,
@@ -1149,7 +1305,10 @@ pub async fn inspect_media(
                 ]);
                 command.args(&runtime_args);
                 command.args(cookie_jar.args());
-                command.arg(&safe_url);
+                if let Some((_, index)) = x_video_selection(&safe_url) {
+                    command.args(["--match-filter", &format!("playlist_index = {index}")]);
+                }
+                command.args(media_url_args(&safe_url));
                 let output = run_output(command, &active_pid, &cancelled);
                 let retry = match &output {
                     Ok(output) if !output.status.success() =>
@@ -1178,8 +1337,10 @@ pub async fn inspect_media(
                 format!("{error_prefix}yt-dlp: {error}")
             });
         }
-        let value: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|e| format!("{SOURCE_METADATA_ERROR_PREFIX}Output metadata yt-dlp tidak valid: {e}"))?;
+        if output.stdout.is_empty() && x_video_selection(&safe_url).is_some() {
+            return Err("media_source_x_multiple:Periksa nomor video di tautan X.".into());
+        }
+        let value = parse_media_metadata(&output.stdout)?;
         let duration = inspected_duration(&value, &safe_url, || {
             duration_probe::recover_public_duration(&app, &yt_dlp, &safe_url, &runtime_args, &cookie_jar, &active_pid, &cancelled)
                 .map_err(|error| if cancelled.load(Ordering::SeqCst) || error.starts_with(SOURCE_DURATION_ERROR_PREFIX) { error } else { format!("{SOURCE_UNKNOWN_DURATION_ERROR_PREFIX}{error}") })
@@ -1191,6 +1352,9 @@ pub async fn inspect_media(
             MAX_METADATA_TITLE_BYTES,
         )?;
         let channel = metadata_channel(&value)?;
+        *app.state::<crate::state::AppState>().youtube_audio.lock()
+            .map_err(|_| "Pilihan audio YouTube terkunci.")? =
+            is_youtube_url(&safe_url).then(|| YouTubeAudio::inspected(&value)).flatten();
         Ok(VideoMetadata {
             audio_recovered: false,
             id: required_metadata_text(&value, "id", "unknown", MAX_METADATA_ID_BYTES)?,
@@ -1213,6 +1377,28 @@ pub async fn inspect_media(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn linux_ffmpeg_finds_host_ca_bundles_without_overriding_ssl_cert_file() {
+        for bundle in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        ] {
+            let bundle = super::Path::new(bundle);
+            assert_eq!(
+                super::linux_ffmpeg_ca_bundle(false, |path| path == bundle),
+                Some(bundle)
+            );
+        }
+        assert_eq!(super::linux_ffmpeg_ca_bundle(false, |_| false), None);
+        assert_eq!(
+            super::linux_ffmpeg_ca_bundle(true, |_| panic!("explicit CA override")),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn short_link_retries_http_503_before_following_a_redirect() {
         use reqwest::{header, StatusCode};
@@ -2057,6 +2243,31 @@ mod tests {
     }
 
     #[test]
+    fn x_playlist_selection_survives_metadata_probe_and_retry() {
+        let base = "https://x.com/primevideouk/status/1578401165338976258";
+        for n in ["1", "2"] {
+            let selected = format!("{base}#video={n}");
+            assert_eq!(
+                super::media_url_args(&selected),
+                ["--playlist-items", n, base]
+            );
+            assert_eq!(
+                super::safe_webpage_url(&serde_json::json!({"webpage_url": base}), &selected),
+                selected
+            );
+            assert!(super::download_media_filter(&selected)
+                .ends_with(&format!(" & playlist_index = {n}")));
+        }
+        for other in [
+            "https://example.org/status/123#video=2",
+            "https://x.com/user/status/123/video/2",
+            "https://x.com/user/status/123#video=1,2",
+        ] {
+            assert_eq!(super::media_url_args(other), [other]);
+        }
+    }
+
+    #[test]
     fn accepts_supported_social_video_hosts() {
         for url in [
             "https://www.youtube.com/watch?v=abc",
@@ -2112,6 +2323,39 @@ mod tests {
             .unwrap()
             .contains("terlalu besar"));
         assert_eq!(*tracker.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn multiple_x_videos_require_an_explicit_attachment() {
+        let first = r#"{"extractor_key":"Twitter","id":"1600649511827038209","duration":113.49}"#;
+        let second = r#"{"extractor_key":"Twitter","id":"1600649511827013632","duration":102.226}"#;
+        let parse_error = |s: String| {
+            crate::types::ErrorPayload::from(super::parse_media_metadata(s.as_bytes()).unwrap_err())
+                .code
+        };
+        assert_eq!(
+            parse_error(format!("{first}\r\n{second}\r\n")),
+            "media_source_x_multiple"
+        );
+        assert_eq!(
+            super::parse_media_metadata(second.as_bytes()).unwrap()["duration"],
+            102.226
+        );
+        for extra in ["broken", r#"{"extractor_key":"Youtube"}"#] {
+            assert_eq!(
+                parse_error(format!("{first}\n{extra}")),
+                "media_source_metadata"
+            );
+        }
+        for error in [
+            "No video could be found in this tweet",
+            "This broadcast is no longer available",
+        ] {
+            assert_eq!(
+                metadata_error_prefix("https://x.com/user/status/123", error),
+                super::SOURCE_UNAVAILABLE_ERROR_PREFIX
+            );
+        }
     }
 
     #[test]
@@ -2173,6 +2417,14 @@ mod tests {
             ("%(thumbnail|null)j", "null"),
             ("%(webpage_url|null)j", r#""https://example.test/video""#),
             ("%(availability|null)j", "null"),
+            ("%(language|null)j", "null"),
+            ("%(vcodec|null)j", "null"),
+            ("%(acodec|null)j", "null"),
+            ("%(abr|null)j", "null"),
+            ("%(asr|null)j", "null"),
+            ("%(audio_channels|null)j", "null"),
+            ("%(quality|null)j", "null"),
+            ("%(language_preference|null)j", "null"),
             ("%(extractor_key|null)j", r#""Test""#),
             ("%(extractor|null)j", r#""test""#),
         ] {

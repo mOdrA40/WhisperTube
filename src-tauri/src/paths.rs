@@ -129,6 +129,7 @@ pub(crate) fn whisper_cli_command(engine: &Path) -> Command {
         command.current_dir(directory);
     }
     command.env_remove("GGML_BACKEND_PATH");
+    command.env_remove("WHISPER_ARG_DEVICE");
     crate::process::hide_console(&mut command);
     command
 }
@@ -493,8 +494,16 @@ pub fn clear_invalid_runtime_destination(
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     crate::io_cancel::check(cancelled)?;
-    if !destination.exists() {
-        return Ok(());
+    let metadata = match fs::symlink_metadata(destination) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("Gagal memeriksa runtime lama: {error}")),
+    };
+    if crate::durable::is_link(&metadata) {
+        return Err(
+            "Runtime lama tidak valid berupa symbolic link dan tidak dapat diganti otomatis."
+                .into(),
+        );
     }
     if is_regular_file(&destination.join(executable))
         && runtime_manifest_matches_cancelable(
@@ -509,14 +518,6 @@ pub fn clear_invalid_runtime_destination(
         );
     }
 
-    let metadata = fs::symlink_metadata(destination)
-        .map_err(|error| format!("Gagal memeriksa runtime lama yang tidak valid: {error}"))?;
-    if crate::durable::is_link(&metadata) {
-        return Err(
-            "Runtime lama tidak valid berupa symbolic link dan tidak dapat diganti otomatis."
-                .into(),
-        );
-    }
     if metadata.is_dir() {
         crate::io_cancel::check(cancelled)?;
         fs::remove_dir_all(destination).map_err(|error| {

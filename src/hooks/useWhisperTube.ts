@@ -90,6 +90,7 @@ function localizedMetadataError(cause: unknown, t: Translate) {
   if (code === "media_source_unavailable") return t("error.sourceUnavailable");
   if (code === "media_source_runtime") return t("error.sourceRuntime");
   if (code === "media_source_metadata") return t("error.sourceMetadata");
+  if (code === "media_source_x_multiple") return t("error.sourceXMultiple");
   if (code === "media_source_duration") return t("error.sourceDuration");
   if (code === "media_source_duration_unknown") return t("error.sourceDurationUnknown");
   if (code === "media_source_blocked") return t("error.sourceBlocked");
@@ -146,6 +147,7 @@ export function useWhisperTube() {
   const [transcriptionTimerActive, setTranscriptionTimerActive] = useState(false);
   const transcriptionStartedAtRef = useRef<number | null>(null);
   const localImportCancelled = useRef(false);
+  const inspectionOperation = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [inspecting, setInspecting] = useState(false);
   const [cancellingInspection, setCancellingInspection] = useState(false);
@@ -157,6 +159,7 @@ export function useWhisperTube() {
   const [resumeCheck, setResumeCheck] = useState<{
     source: string; pending: boolean; stage: TranscriptionResumeStage | null;
   } | null>(null);
+  const resolvedResumeSource = useRef<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const modelDownloadRequest = useRef<{ id: string; operationId: string } | null>(null);
   const transcriptionOperation = useRef<string | null>(null);
@@ -201,19 +204,6 @@ export function useWhisperTube() {
     if (copyTimeoutRef.current !== null) window.clearTimeout(copyTimeoutRef.current);
   }, []);
 
-  useEffect(() => {
-    if (!busy || !transcriptionTimerActive || transcriptionStartedAtRef.current === null) return;
-    const updateElapsed = () => {
-      const startedAt = transcriptionStartedAtRef.current;
-      if (startedAt !== null) setTranscriptionElapsedMs(performance.now() - startedAt);
-    };
-    updateElapsed();
-    // The display has whole-second precision; faster ticks only rerender the
-    // application without changing the visible timer.
-    const timer = window.setInterval(updateElapsed, 1000);
-    return () => window.clearInterval(timer);
-  }, [busy, transcriptionTimerActive]);
-
   const selectedModel = models.find((model) => model.id === modelId);
   const selectedCudaDevice = useMemo(() => {
     const devices = system?.computeDevices.filter((device) => device.backend === "cuda") ?? [];
@@ -231,7 +221,7 @@ export function useWhisperTube() {
     (metadata?.source === "Local audio" || system?.ytDlp) &&
       system.ffmpeg &&
       (isQwenModel(modelId)
-        ? (supportsModelBackend(modelId, backend, system) && (backend !== "cuda" || cudaReady))
+        ? (supportsModelBackend(modelId, backend, system) && (backend !== "cuda" || (cudaReady && selectedCudaDevice !== undefined)))
         : backend === "cpu"
         ? system.cpuEngine
         : backend === "cuda"
@@ -249,7 +239,12 @@ export function useWhisperTube() {
     setRefreshingSystem(true);
     try {
       const historyRequest = scope === "all" || scope === "history"
-        ? listHistory()
+        ? listHistory().then((page) => {
+          setHistory(page.items);
+          setHistoryHasMore(page.hasMore);
+          setHistoryTotalCount(page.totalCount ?? page.items.length);
+          return page;
+        })
         : Promise.resolve(null);
       const systemRequest = scope === "all" ? getSystemStatus() : Promise.resolve(null);
       const modelsRequest = scope === "all"
@@ -279,11 +274,6 @@ export function useWhisperTube() {
       }
       if (systemResult.status === "rejected") setSystemChecked(true);
       if (modelsResult.status === "fulfilled" && modelsResult.value !== null) setModels(modelsResult.value);
-      if (historyResult.status === "fulfilled" && historyResult.value !== null) {
-        setHistory(historyResult.value.items);
-        setHistoryHasMore(historyResult.value.hasMore);
-        setHistoryTotalCount(historyResult.value.totalCount);
-      }
       if (storageResult.status === "fulfilled" && storageResult.value !== null) {
         const bytes = storageResult.value;
         setSystem((previous) => previous && { ...previous, jobStorageBytes: bytes });
@@ -312,9 +302,9 @@ export function useWhisperTube() {
     return request;
   }, [refreshSystemNow]);
 
-  const refreshSystemFromUi = useCallback(async () => {
+  const refreshSystemFromUi = useCallback(async (scope: RefreshScope = "all") => {
     try {
-      await refreshSystem();
+      await refreshSystem(scope);
     } catch (cause) {
       setError(friendlyError(cause));
     }
@@ -333,7 +323,7 @@ export function useWhisperTube() {
       const page = await listHistory();
       setHistory(page.items);
       setHistoryHasMore(page.hasMore);
-      setHistoryTotalCount(page.totalCount);
+      setHistoryTotalCount(page.totalCount ?? page.items.length);
     } catch {
       // Preserve the mutation error: a failed reconciliation must not hide its cause.
     }
@@ -495,6 +485,7 @@ export function useWhisperTube() {
     setSearchQuery("");
     setNetworkSpeedBytesPerSecond(null);
     setProgress(initialProgress);
+    setTranscriptionElapsedMs(null);
     setError(null);
   }
 
@@ -519,12 +510,17 @@ export function useWhisperTube() {
   }
 
   const deferredSearchQuery = useDeferredValue(searchQuery);
+  const searchingTranscript = deferredSearchQuery.trim().length > 0;
+  const searchableSegments = useMemo(
+    () => searchingTranscript ? result?.segments.map((segment) => segment.text.toLowerCase()) : undefined,
+    [result, searchingTranscript],
+  );
   const filteredSegments = useMemo(() => {
     if (!result) return [];
     const query = deferredSearchQuery.trim().toLowerCase();
     if (!query) return result.segments;
-    return result.segments.filter((segment) => segment.text.toLowerCase().includes(query));
-  }, [deferredSearchQuery, result]);
+    return result.segments.filter((_, index) => searchableSegments?.[index].includes(query));
+  }, [deferredSearchQuery, result, searchableSegments]);
 
   const modelDownloadActive = Object.keys(downloadingModel).length > 0;
   const appUpdateInstalling = appUpdateStatus === "installing";
@@ -544,17 +540,23 @@ export function useWhisperTube() {
   useEffect(() => {
     // The lookup itself blocks competing actions, but must not cancel its own
     // effect when checkingResume becomes true.
-    if (!resumeUrl || resumeDuration === undefined || foregroundOperationActive) {
+    if (!resumeUrl || resumeDuration === undefined) {
+      resolvedResumeSource.current = null;
       setResumeCheck(null);
       return;
     }
-    let disposed = false;
     const source = JSON.stringify([resumeUrl, resumeDuration, resumeRevision]);
+    if (foregroundOperationActive || resolvedResumeSource.current === source) return;
+    let disposed = false;
     setResumeCheck({ source, pending: true, stage: null });
     getTranscriptionResumeStage(resumeUrl, resumeDuration).then((stage) => {
-      if (!disposed) setResumeCheck({ source, pending: false, stage });
+      if (!disposed) {
+        resolvedResumeSource.current = source;
+        setResumeCheck({ source, pending: false, stage });
+      }
     }).catch((cause) => {
       if (disposed) return;
+      resolvedResumeSource.current = source;
       setResumeCheck({ source, pending: false, stage: null });
       if (!isOperationConflict(cause)) setError((previous) => previous ?? friendlyError(cause));
     });
@@ -602,29 +604,9 @@ export function useWhisperTube() {
     }
     return null;
   }, [backend, computeTargetId, modelId, system, t]);
-  const canStart = Boolean(!operationActive && !checkingResume && metadata && selectedModel?.installed && runtimeReady && !vramWarning && !acceleratorWarning);
-  const modelDownloadBlockReasons = useMemo<Record<string, string>>(() => {
-    const reasons: Record<string, string> = {};
-    const cudaTarget = backend === "cuda";
-    if (!system || !cudaTarget) return reasons;
-    const available = selectedCudaDevice?.freeMemoryMb;
-    for (const model of models) {
-      if (!selectedCudaDevice) {
-        reasons[model.id] = t("error.cudaDeviceUnavailable");
-      } else if (available === null || available === undefined) {
-        reasons[model.id] = t("error.vramUnreadable");
-      } else if (available < model.vramRequiredMb) {
-        reasons[model.id] = t("error.vramTooLow", {
-          model: getModelCopy(model, t).label,
-          required: `${(model.vramRequiredMb / 1024).toFixed(1)} GB`,
-          available: `${(available / 1024).toFixed(1)} GB`,
-        });
-      }
-    }
-    return reasons;
-  }, [backend, selectedCudaDevice, models, system, t]);
+  const canStart = Boolean(!operationActive && metadata && selectedModel?.installed && runtimeReady && !acceleratorWarning);
   const modelDownloadBlocked = Boolean(
-    selectedModel && modelDownloadBlockReasons[selectedModel.id],
+    backend === "cuda" && !selectedCudaDevice,
   );
 
   function handleComputeTargetChange(targetId: string) {
@@ -650,22 +632,26 @@ export function useWhisperTube() {
   }
 
   async function inspectVideo() {
-    if (operationActive) return;
+    if (operationActive || inspectionOperation.current !== null) return;
     if (!url.trim()) {
       setError(t("error.emptyUrl"));
       return;
     }
+    const operationId = createOperationId();
+    inspectionOperation.current = operationId;
     setInspecting(true);
     setCancellingInspection(false);
     setError(null);
     setCurrentResult(null);
     try {
-      setMetadata(await inspectMedia(url.trim(), cookiesPath));
+      setMetadata(await inspectMedia(url.trim(), cookiesPath, operationId));
+      setResumeRevision((revision) => revision + 1);
     } catch (cause) {
       setMetadata(null);
       if (errorCode(cause) === "operation_cancelled") return;
       setError(localizedMetadataError(cause, t));
     } finally {
+      inspectionOperation.current = null;
       setInspecting(false);
       setCancellingInspection(false);
     }
@@ -683,17 +669,20 @@ export function useWhisperTube() {
       setMetadata(null);
       setCurrentResult(null);
       setUrl("");
-      setMetadata(await inspectLocalAudio(path));
+      const operationId = createOperationId();
+      inspectionOperation.current = operationId;
+      setMetadata(await inspectLocalAudio(path, operationId));
     } catch (cause) {
       const message = friendlyError(cause);
       if (errorCode(cause) !== "operation_cancelled") setError(message);
     } finally {
+      inspectionOperation.current = null;
       setInspecting(false);
       setCancellingInspection(false);
     }
   }
 
-  async function handleDownloadModel(id: string) {
+  async function handleDownloadModel(id: string, target = computeTargetId) {
     if (operationActive || modelDownloadRequest.current) return;
     const operationId = createOperationId();
     modelDownloadRequest.current = { id, operationId };
@@ -703,20 +692,16 @@ export function useWhisperTube() {
       [id]: { id, downloadedBytes: 0, totalBytes: 0, percent: 0, bytesPerSecond: null },
     }));
     try {
-      await downloadModel(id, computeTargetId, operationId);
+      await downloadModel(id, target, operationId).finally(() => {
+        modelDownloadRequest.current = null;
+        setNetworkSpeedBytesPerSecond(null);
+        setDownloadingModel({});
+      });
       await refreshAfterSuccessfulOperation(isQwenModel(id) ? "all" : "models");
     } catch (cause) {
       if (isQwenModel(id)) await refreshAfterMutationFailure();
       const message = friendlyError(cause);
       if (errorCode(cause) !== "operation_cancelled") setError(message);
-    } finally {
-      modelDownloadRequest.current = null;
-      setNetworkSpeedBytesPerSecond(null);
-      setDownloadingModel((previous) => {
-        const next = { ...previous };
-        delete next[id];
-        return next;
-      });
     }
   }
 
@@ -856,10 +841,6 @@ export function useWhisperTube() {
       setError(t("error.runtimeIncomplete"));
       return;
     }
-    if (vramWarning) {
-      setError(vramWarning);
-      return;
-    }
     if (acceleratorWarning) {
       setError(acceleratorWarning);
       return;
@@ -892,7 +873,7 @@ export function useWhisperTube() {
         title: metadata.title,
         channel: metadata.channel,
         duration: metadata.duration,
-        cookiesPath,
+        cookiesPath: cookiesPath || null,
         backend,
         computeDeviceId: computeTargetId,
         language,
@@ -901,6 +882,7 @@ export function useWhisperTube() {
       }, {
         success: { title: t("notification.successTitle"), body: t("notification.transcriptionComplete") },
         completedWithNote: { title: t("notification.noteTitle"), body: t("notification.noteBody") },
+        cleanupPending: { title: t("notification.noteTitle"), body: t("notification.cleanupPending") },
         failed: { title: t("notification.failedTitle"), body: t("notification.failedBody") },
         cancelled: { title: t("notification.cancelledTitle"), body: t("notification.cancelledBody") },
       }, operationId);
@@ -942,7 +924,7 @@ export function useWhisperTube() {
   async function handleCancelJob() {
     if (busy && (progress.stage === "finalizing" || progress.stage === "done")) return;
     try {
-      await cancelJobRequest();
+      await cancelJobRequest(transcriptionOperation.current ?? modelDownloadRequest.current?.operationId ?? runtimeInstall.current?.operationId);
     } catch (cause) {
       setError(errorCode(cause) === "job_finalizing" ? t("progress.cannotCancelFinalizing") : friendlyError(cause));
     }
@@ -970,7 +952,7 @@ export function useWhisperTube() {
     localImportCancelled.current = true;
     setCancellingInspection(true);
     try {
-      await cancelJobRequest();
+      if (inspectionOperation.current !== null) await cancelJobRequest(inspectionOperation.current);
     } catch (cause) {
       setCancellingInspection(false);
       setError(friendlyError(cause));
@@ -1088,13 +1070,12 @@ export function useWhisperTube() {
     setLoadingMoreHistory(true);
     setError(null);
     try {
-      const page = await listHistory(history.at(-1)?.id ?? null);
+      const page = await listHistory(history.at(-1)?.id ?? null, false);
       setHistory((previous) => {
         const known = new Set(previous.map((item) => item.id));
         return [...previous, ...page.items.filter((item) => !known.has(item.id))];
       });
       setHistoryHasMore(page.hasMore);
-      setHistoryTotalCount(page.totalCount);
     } catch (cause) {
       setError(friendlyError(cause));
     } finally {
@@ -1172,6 +1153,7 @@ export function useWhisperTube() {
     setSearchQuery,
     progress,
     transcriptionElapsedMs,
+    transcriptionStartedAt: transcriptionTimerActive ? transcriptionStartedAtRef.current : null,
     busy,
     operationActive,
     resettingData,
@@ -1192,7 +1174,6 @@ export function useWhisperTube() {
     checkingResume,
     retryAvailable,
     modelDownloadBlocked,
-    modelDownloadBlockReasons,
     vramWarning,
     acceleratorWarning,
     refreshSystem: refreshSystemFromUi,

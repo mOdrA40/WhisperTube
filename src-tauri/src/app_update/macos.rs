@@ -339,9 +339,8 @@ pub(super) fn request_install(bytes: &[u8], version: &str, signature: &str) -> R
         }
     }
     Err(format!(
-        "Installer pembaruan macOS gagal ({}). {}",
-        result.status,
-        String::from_utf8_lossy(&result.stderr).trim()
+        "Installer pembaruan macOS gagal ({}). Gunakan DMG resmi jika pemasangan perlu diulang.",
+        result.status
     ))
 }
 

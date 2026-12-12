@@ -7,6 +7,10 @@ on:
         description: Run the CUDA smoke test on the configured Windows GPU runner
         type: boolean
         default: false
+      metal_smoke:
+        description: Test the bundled Metal engines on the configured macOS GPU runners
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -35,7 +39,7 @@ jobs:
   build-unix:
     name: ${{ matrix.package }}
     needs: validate-release
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ inputs.metal_smoke && matrix.metal_runner || matrix.os }}
     env:
       TAURI_CREATE_UPDATER_ARTIFACTS: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
       UPDATE_ARCH: ${{ matrix.architecture }}
@@ -46,11 +50,15 @@ jobs:
           - os: macos-15
             package: whispertube-macos-arm64
             architecture: arm64
+            metal_runner: ${{ vars.WHISPERTUBE_METAL_ARM64_RUNNER }}
+            runner_arch: ARM64
             setup_script: setup-macos.sh
             build_script: build-macos.sh
           - os: macos-15-intel
             package: whispertube-macos-x64
             architecture: x64
+            metal_runner: ${{ vars.WHISPERTUBE_METAL_X64_RUNNER }}
+            runner_arch: X64
             setup_script: setup-macos.sh
             build_script: build-macos.sh
           - os: ubuntu-24.04
@@ -60,6 +68,15 @@ jobs:
             build_script: build-linux.sh
 
     steps:
+      - name: Require a matching macOS runner with Metal
+        if: inputs.metal_smoke && matrix.runner_arch && (matrix.metal_runner == '' || runner.os != 'macOS' || runner.arch != matrix.runner_arch)
+        shell: bash
+        env:
+          REQUIRED_ARCH: ${{ matrix.runner_arch }}
+        run: |
+          echo "::error::Set WHISPERTUBE_METAL_${REQUIRED_ARCH}_RUNNER to a matching macOS runner with Metal."
+          exit 1
+
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,11 +137,11 @@ jobs:
             file \
             libxdo-dev \
             libssl-dev \
+            openssl \
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
             xdg-utils \
-            ffmpeg \
             cmake \
             pkg-config \
             git \
@@ -140,10 +157,24 @@ jobs:
           chmod +x "scripts/$SETUP_SCRIPT"
           "scripts/$SETUP_SCRIPT"
 
+      - name: Verify bundled Whisper shared library paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            node scripts/verify-runtime-loadpaths.mjs src-tauri/runtime/macos/cpu
+            node scripts/verify-runtime-loadpaths.mjs src-tauri/runtime/macos/metal
+          else
+            node scripts/verify-runtime-loadpaths.mjs src-tauri/runtime/linux/cpu
+          fi
+
+      - name: Verify delegated HLS over HTTPS with bundled media runtime
+        run: node scripts/verify-hls-download.mjs
+
       - name: Build native application bundle
         shell: bash
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           BUILD_SCRIPT: ${{ matrix.build_script }}
           WHISPERTUBE_REUSE_PREPARED_NODE_MODULES: '1'
         run: |
@@ -155,8 +186,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl --fail --location --retry 3 --connect-timeout 30 --max-time 600 --output "$RUNNER_TEMP/ggml-base.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --connect-timeout 30 --max-time 600 --output "$RUNNER_TEMP/ggml-base.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
           node scripts/verify-native-inference.mjs "$RUNNER_TEMP/ggml-base.bin"
+
+      - name: Verify bundled Metal device selection and initialization
+        if: inputs.metal_smoke && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "$RUNNER_TEMP/whispertube-metal.XXXXXX")"
+          xcrun clang -Wall -Wextra -Werror -dynamiclib -framework Metal \
+            scripts/metal-smoke-init-failure.m -o "$scratch/init-failure.dylib"
+          node scripts/verify-native-inference.mjs "$RUNNER_TEMP/ggml-base.bin" --metal \
+            src-tauri/runtime/macos/metal/whisper-cli "$scratch/init-failure.dylib"
 
       - name: Verify FFmpeg dependency boundary
         shell: bash
@@ -308,6 +350,10 @@ jobs:
         shell: pwsh
         run: .\scripts\setup-windows.ps1
 
+      - name: Verify delegated HLS and TLS 1.3 with the Windows runtime
+        shell: bash
+        run: node scripts/verify-hls-download.mjs --tls13
+
       - name: Build Windows NSIS installer
         shell: pwsh
         env:
@@ -328,7 +374,7 @@ jobs:
         shell: pwsh
         run: |
           $model = Join-Path $env:RUNNER_TEMP 'ggml-base.bin'
-          Invoke-WebRequest -Uri 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin' -OutFile $model -TimeoutSec 600
+          Invoke-WebRequest -Uri 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin' -OutFile $model -TimeoutSec 600 -MaximumRetryCount 3 -RetryIntervalSec 2
           node scripts/verify-native-inference.mjs $model
           if ($LASTEXITCODE -ne 0) { throw 'Native CPU inference check failed.' }
 

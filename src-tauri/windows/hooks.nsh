@@ -129,10 +129,28 @@ FunctionEnd
 
 !macro NSIS_HOOK_POSTUNINSTALL
   StrCmp $WhisperTubeRemoveUserData "1" 0 whispertube_uninstall_done
-  IfFileExists "$LOCALAPPDATA\app.whispertube.local" 0 whispertube_uninstall_done
   Push $R0
   Push $R1
+  Push $R2
+  StrCpy $R0 -1
   StrCpy $R1 0
+  StrCpy $R2 ""
+  ; HKCU = 0x80000001. Treat an already absent key/path as a successful cleanup.
+  System::Call 'advapi32::RegDeleteTreeW(p 0x80000001, w "SOFTWARE\Classes\AppUserModelId\app.whispertube.local") i .R1'
+  StrCmp $R1 "0" whispertube_registry_done
+  StrCmp $R1 "2" whispertube_registry_absent
+  StrCmp $R1 "3" whispertube_registry_absent
+  DetailPrint "Could not remove the WhisperTube notification identity (Win32 error $R1)."
+  StrCpy $R2 "$\r$\n$\r$\nThe WhisperTube notification identity could not be removed (Win32 error $R1)."
+  Goto whispertube_registry_done
+
+  whispertube_registry_absent:
+    StrCpy $R1 0
+  whispertube_registry_done:
+  IfFileExists "$LOCALAPPDATA\app.whispertube.local" whispertube_cleanup_storage
+  StrCmp $R1 "0" whispertube_cleanup_done whispertube_cleanup_failed
+
+  whispertube_cleanup_storage:
   Push "$LOCALAPPDATA\app.whispertube.local"
   Call ${WHISPERTUBE_CLEANUP_PREFIX}WhisperTubeOpenCleanupDirectory
   Pop $R0
@@ -143,6 +161,7 @@ FunctionEnd
   !insertmacro WHISPERTUBE_PURGE_OWNED_DIR "$LOCALAPPDATA\app.whispertube.local\jobs"
   !insertmacro WHISPERTUBE_PURGE_OWNED_DIR "$LOCALAPPDATA\app.whispertube.local\runtime"
   !insertmacro WHISPERTUBE_PURGE_OWNED_DIR "$LOCALAPPDATA\app.whispertube.local\cookie-jars"
+  !insertmacro WHISPERTUBE_PURGE_OWNED_DIR "$LOCALAPPDATA\app.whispertube.local\branding"
   Delete "$LOCALAPPDATA\app.whispertube.local\whispertube.db"
   ; Never discard recovery files when the main database is still in use.
   IfFileExists "$LOCALAPPDATA\app.whispertube.local\whispertube.db" whispertube_cleanup_failed 0
@@ -159,11 +178,12 @@ FunctionEnd
 
   whispertube_cleanup_failed:
     MessageBox MB_OK|MB_ICONEXCLAMATION \
-      "WhisperTube was uninstalled, but some user data could not be removed. Close WhisperTube and delete the remaining data from:$\r$\n$\r$\n$LOCALAPPDATA\app.whispertube.local"
+      "WhisperTube was uninstalled, but some user data could not be removed. Check the remaining data in:$\r$\n$\r$\n$LOCALAPPDATA\app.whispertube.local$R2"
 
   whispertube_cleanup_done:
     IntPtrCmp $R0 -1 +2
     System::Call 'kernel32::CloseHandle(p $R0)'
+    Pop $R2
     Pop $R1
     Pop $R0
   whispertube_uninstall_done:

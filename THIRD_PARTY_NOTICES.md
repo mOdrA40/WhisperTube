@@ -18,6 +18,10 @@ own licenses and notices.
   https://github.com/alexcrichton/tar-rs, https://github.com/rust-lang/flate2-rs.
 
 - whisper.cpp: MIT License. Source: https://github.com/ggml-org/whisper.cpp
+- Microsoft Visual C++ runtime and OpenMP runtime: the Windows package includes
+  the x64 Microsoft-signed redistributable DLLs from the Visual Studio toolchain.
+  The Microsoft Visual Studio license and redistribution terms apply.
+  https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files
 - Whisper model files: downloaded from the ggerganov/whisper.cpp model
   repository on Hugging Face: https://huggingface.co/ggerganov/whisper.cpp.
   Review the model repository and the applicable terms for the exact model
@@ -27,10 +31,12 @@ own licenses and notices.
   https://github.com/yt-dlp/yt-dlp
 - FFmpeg: licensing depends on the exact configuration and enabled components.
   Windows uses the pinned Gyan.dev essentials build. macOS and Linux build
-  FFmpeg 9.0.2 from the pinned source archive with static linking,
-  autodetection disabled, and network support disabled. Review the exact
-  configuration and provide the required notices and source offers before
-  redistributing binaries.
+  FFmpeg 9.0.2 from the pinned source archive with static FFmpeg libraries
+  and autodetection disabled. Both enable LGPL version 3 or later and
+  statically link OpenSSL 3 (Apache License 2.0) for HTTPS, including TLS 1.3.
+  https://www.openssl.org/source/license.html
+  Review the exact configuration and provide the required notices and source
+  offers before redistributing binaries.
 - Tauri and its plugins: a multi-license ecosystem that includes MIT and
   Apache-2.0 components. Review the exact crates and bundled notices for the
   release being distributed.

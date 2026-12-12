@@ -310,11 +310,15 @@ where
     Ok(history_id)
 }
 
-pub fn list_history(app: &AppHandle, before_id: Option<i64>) -> Result<HistoryPageResult, String> {
+pub fn list_history(
+    app: &AppHandle,
+    before_id: Option<i64>,
+    include_count: bool,
+) -> Result<HistoryPageResult, String> {
     if before_id.is_some_and(|id| id <= 0) {
         return Err("Cursor history tidak valid.".into());
     }
-    list_history_in(&open_connection(app)?, before_id)
+    list_history_in(&open_connection(app)?, before_id, include_count)
 }
 
 const FIRST_HISTORY_PAGE_SQL: &str =
@@ -324,9 +328,14 @@ const NEXT_HISTORY_PAGE_SQL: &str =
     "SELECT id, title, channel, source_url, created_at, duration, language, model, backend
     FROM history WHERE id < ?2 ORDER BY id DESC LIMIT ?1";
 
-fn list_history_in(conn: &Connection, before_id: Option<i64>) -> Result<HistoryPageResult, String> {
-    let total_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))
+fn list_history_in(
+    conn: &Connection,
+    before_id: Option<i64>,
+    include_count: bool,
+) -> Result<HistoryPageResult, String> {
+    let total_count = include_count
+        .then(|| conn.query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0)))
+        .transpose()
         .map_err(|e| format!("Gagal menghitung history: {e}"))?;
     let limit = (HISTORY_PAGE_SIZE + 1) as i64;
     let first_parameters = [&limit as &dyn rusqlite::ToSql];
@@ -379,11 +388,11 @@ fn load_history_in(conn: &Connection, root: &Path, id: i64) -> Result<Transcript
             |row| row.get(0),
         )
         .map_err(|e| format!("History tidak ditemukan: {e}"))?;
-    let job_dir = job_dir_for_result_in(root, &result_path)?
-        .ok_or_else(|| "File transcript history tidak ditemukan.".to_string())?;
+    let job_dir = job_dir_for_result_in(root, &result_path)?;
     if crate::history_files::is_deleted(conn, id, "transcript")? {
-        return crate::history_files::metadata_only_result(conn, id, &job_dir);
+        return crate::history_files::metadata_only_result(conn, id, job_dir.as_deref());
     }
+    let job_dir = job_dir.ok_or("File transcript history tidak ditemukan.")?;
     let mut result = read_result_file(&job_dir)?;
     result.history_id = id;
     result.transcript_available = true;
@@ -400,6 +409,8 @@ fn load_history_in(conn: &Connection, root: &Path, id: i64) -> Result<Transcript
         .to_string_lossy()
         .into_owned();
     let audio = job_dir.join("audio.wav");
+    result.audio_cleanup_pending =
+        audio_retention(conn, id)? == Some(false) && crate::paths::is_regular_file(&audio);
     result.audio_path = (result.audio_path.is_some()
         && !crate::history_files::is_deleted(conn, id, "audio")?
         && crate::paths::is_regular_file(&audio))
@@ -451,11 +462,15 @@ pub fn referenced_job_directories(app: &AppHandle) -> Result<HashSet<PathBuf>, S
     referenced_job_directories_in(&conn, &jobs_root)
 }
 
+pub(crate) fn cache_exclusions(app: &AppHandle, root: &Path) -> Result<HashSet<PathBuf>, String> {
+    referenced_job_directories_before(&open_connection(app)?, root, None, true)
+}
+
 fn referenced_job_directories_in(
     conn: &Connection,
     jobs_root: &Path,
 ) -> Result<HashSet<PathBuf>, String> {
-    referenced_job_directories_before(conn, jobs_root, None)
+    referenced_job_directories_before(conn, jobs_root, None, false)
 }
 
 pub(crate) fn resume_exclusions(
@@ -470,7 +485,7 @@ pub(crate) fn resume_exclusions(
     .map_err(|e| format!("Gagal membuka history untuk resume: {e}"))?;
     conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|e| format!("Gagal mengatur timeout history untuk resume: {e}"))?;
-    let result = referenced_job_directories_before(&conn, jobs_root, Some(deadline));
+    let result = referenced_job_directories_before(&conn, jobs_root, Some(deadline), false);
     if Instant::now() >= deadline {
         if let Err(error) = result.as_ref() {
             eprintln!("WhisperTube: pemeriksaan resume melewati batas waktu: {error}");
@@ -484,9 +499,16 @@ fn referenced_job_directories_before(
     conn: &Connection,
     jobs_root: &Path,
     deadline: Option<Instant>,
+    require_complete: bool,
 ) -> Result<HashSet<PathBuf>, String> {
     let root = canonical_jobs_root(jobs_root)?;
     let (mut directories, warnings) = inventory_history_directories_before(conn, &root, deadline)?;
+    if require_complete && !warnings.is_empty() {
+        return Err(format!(
+            "Kepemilikan cache job tidak dapat dipastikan: {}",
+            warnings.join("; ")
+        ));
+    }
     for warning in warnings {
         eprintln!("WhisperTube history reference warning: {warning}");
     }
@@ -921,13 +943,19 @@ pub(crate) fn cleanup_job_storage_in(conn: &Connection, root: &Path) -> Result<(
         let name = entry.file_name();
         let owned = name
             .to_str()
-            .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name))
-            && fs::symlink_metadata(path.join(".in-progress"))
-                .is_ok_and(|marker| marker.is_file() && !crate::durable::is_link(&marker));
+            .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name));
+        let has_marker = fs::symlink_metadata(path.join(".in-progress"))
+            .is_ok_and(|marker| marker.is_file() && !crate::durable::is_link(&marker));
         if inventory_complete && owned {
             let cleanup = orphan_is_inactive(&path, &metadata, now).and_then(|inactive| {
                 if inactive {
-                    fs::remove_dir_all(&path)?;
+                    if has_marker {
+                        fs::remove_dir_all(&path)?;
+                    } else if fs::read_dir(&path)?.next().is_none() {
+                        // A crash before the initial marker may leave an empty
+                        // directory. Do not reclaim any unmarked payload.
+                        fs::remove_dir(&path)?;
+                    }
                 }
                 Ok(())
             });
@@ -969,7 +997,7 @@ fn queue_history_deletion_with(
     }
     let ids = ids.iter().copied().collect::<BTreeSet<_>>();
     let transaction = conn
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("Gagal memulai penghapusan: {e}"))?;
     for id in &ids {
         let path: String = transaction
@@ -1135,7 +1163,7 @@ pub fn copy_export(app: &AppHandle, source: &str, target: &str) -> Result<(), St
     {
         return Err("Source export berada di luar storage job WhisperTube.".into());
     }
-    let target_path = PathBuf::from(target);
+    let target_path = external_export_target(Path::new(target), &crate::paths::app_data_dir(app)?)?;
     if target_path.is_dir() || canonical_source == target_path {
         return Err("Target export tidak valid.".into());
     }
@@ -1166,6 +1194,24 @@ pub fn copy_export(app: &AppHandle, source: &str, target: &str) -> Result<(), St
     let mut input = crate::durable::open_regular_read(&canonical_job_dir.join(source_name))
         .map_err(|e| format!("Gagal membuka source export: {e}"))?;
     write_export_atomically(&mut input, &target_path)
+}
+
+fn external_export_target(target: &Path, app_root: &Path) -> Result<PathBuf, String> {
+    let parent = target
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or("Folder target export tidak valid.")?;
+    let name = target
+        .file_name()
+        .ok_or("Nama file target export tidak valid.")?;
+    let parent = fs::canonicalize(parent)
+        .map_err(|e| format!("Gagal memvalidasi folder target export: {e}"))?;
+    let app_root = fs::canonicalize(app_root)
+        .map_err(|e| format!("Gagal memvalidasi folder data aplikasi: {e}"))?;
+    if parent.starts_with(&app_root) {
+        return Err("Pilih target export di luar folder data WhisperTube.".into());
+    }
+    Ok(parent.join(name))
 }
 
 fn write_export_atomically(input: &mut impl Read, target: &Path) -> Result<(), String> {
@@ -1462,15 +1508,22 @@ mod tests {
              SELECT id, 'title', '', '', '', 0, '', '', '', '' FROM ids;",
         )
         .unwrap();
-        let first = super::list_history_in(&conn, None).unwrap();
+        let first = super::list_history_in(&conn, None, true).unwrap();
         assert_eq!(first.items[0].id, 240);
         assert!(first.has_more);
+        assert_eq!(first.total_count, Some(240));
         let cursor = first.items.last().unwrap().id;
         conn.execute("DELETE FROM history WHERE id = ?1", [cursor - 1])
             .unwrap();
-        let next = super::list_history_in(&conn, Some(cursor)).unwrap();
+        let next = super::list_history_in(&conn, Some(cursor), false).unwrap();
         assert_eq!(next.items[0].id, cursor - 2);
-        assert_eq!(next.total_count, 239);
+        assert_eq!(next.total_count, None);
+        assert_eq!(
+            super::list_history_in(&conn, None, true)
+                .unwrap()
+                .total_count,
+            Some(239)
+        );
         let plan: String = conn
             .query_row(
                 &format!("EXPLAIN QUERY PLAN {}", super::NEXT_HISTORY_PAGE_SQL),
@@ -1619,6 +1672,9 @@ mod tests {
         )
         .unwrap();
         assert!(super::job_dir_for_result_in(&fixture.root, bad_path.to_str().unwrap()).is_err());
+        assert!(
+            super::referenced_job_directories_before(&conn, &fixture.root, None, true).is_err()
+        );
         assert_eq!(
             super::referenced_job_directories_in(&conn, &fixture.root).unwrap(),
             referenced
@@ -1628,6 +1684,39 @@ mod tests {
         expire_job(&orphan);
         assert!(cleanup_job_storage_in(&conn, &fixture.root).is_err());
         assert!(orphan.is_dir());
+    }
+
+    #[test]
+    fn metadata_only_history_survives_missing_job_payload() {
+        let fixture = Fixture::new();
+        let conn = fixture.open();
+        let id = fixture.insert(&conn, "missing");
+        fs::remove_dir_all(fixture.root.join("missing")).unwrap();
+        conn.execute(
+            "INSERT INTO history_file_deletions(history_id,kind,pending) VALUES (?1,'transcript',0)",
+            [id],
+        )
+        .unwrap();
+        let result = super::load_history_in(&conn, &fixture.root, id).unwrap();
+        assert_eq!(result.history_id, id);
+        assert!(!result.transcript_available);
+        assert!(result.audio_path.is_none());
+    }
+
+    #[test]
+    fn export_target_cannot_replace_files_from_another_local_job() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path().join("app");
+        let job = storage.join("jobs").join("other");
+        fs::create_dir_all(&job).unwrap();
+        assert!(super::external_export_target(&job.join("transcript.txt"), &storage).is_err());
+        let target = root.path().join("transcript.txt");
+        assert_eq!(
+            super::external_export_target(&target, &storage).unwrap(),
+            fs::canonicalize(root.path())
+                .unwrap()
+                .join("transcript.txt")
+        );
     }
 
     #[test]
@@ -1720,6 +1809,7 @@ mod tests {
             let job = self.root.join(name);
             let result = crate::types::TranscriptResult {
                 audio_recovered: false,
+                audio_cleanup_pending: false,
                 history_id: id,
                 title: "title".into(),
                 channel: "channel".into(),
@@ -2184,7 +2274,11 @@ mod tests {
         expire_job(&unrelated);
         let unmarked = fixture.root.join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&unmarked).unwrap();
+        fs::write(unmarked.join("unknown.txt"), b"unrecognized user data").unwrap();
         expire_job(&unmarked);
+        let empty = fixture.root.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&empty).unwrap();
+        expire_job(&empty);
         let expired = fixture.root.join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&expired).unwrap();
         fs::write(expired.join(".in-progress"), b"job marker").unwrap();
@@ -2199,7 +2293,11 @@ mod tests {
         assert!(error.contains("Nama folder pada intent penghapusan tidak aman"));
         assert!(!expired.exists());
         assert!(unrelated.exists());
-        assert!(unmarked.exists());
+        assert_eq!(
+            fs::read(unmarked.join("unknown.txt")).unwrap(),
+            b"unrecognized user data"
+        );
+        assert!(!empty.exists());
         assert!(!committed.join("audio.wav").exists());
         assert_eq!(
             fs::read(recent.join("audio.wav")).unwrap(),

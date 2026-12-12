@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
@@ -7,7 +8,8 @@ import { test } from "node:test";
 
 const hook = readFileSync(resolve("src-tauri/windows/hooks.nsh"), "utf8");
 const applicationRoot = "$LOCALAPPDATA\\app.whispertube.local";
-const ownedDirectories = ["models", "jobs", "runtime", "cookie-jars"];
+const notificationKey = "SOFTWARE\\Classes\\AppUserModelId\\app.whispertube.local";
+const ownedDirectories = ["models", "jobs", "runtime", "cookie-jars", "branding"];
 const databaseFiles = ["whispertube.db", "whispertube.db-journal", "whispertube.db-wal", "whispertube.db-shm"];
 
 test("development runtime cleanup preserves nested tracked placeholders", { skip: process.platform !== "win32" }, () => {
@@ -39,6 +41,34 @@ test("development runtime cleanup preserves nested tracked placeholders", { skip
     assert.equal(existsSync(nestedPayload), false);
     assert.equal(existsSync(rootPlaceholder), true);
     assert.equal(existsSync(rootPayload), false);
+  } finally {
+    const resolved = resolve(root);
+    assert.ok(resolved.startsWith(resolve(tmpdir()) + sep));
+    rmSync(resolved, { recursive: true, force: true });
+  }
+});
+
+test("development cleanup refuses a redirected runtime ancestor", { skip: process.platform !== "win32" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "whispertube-runtime-containment-"));
+  try {
+    const checkout = join(root, "checkout");
+    const scripts = join(checkout, "scripts");
+    const external = join(root, "external", "windows");
+    mkdirSync(scripts, { recursive: true });
+    mkdirSync(join(checkout, "src-tauri"));
+    mkdirSync(external, { recursive: true });
+    const sentinel = join(external, "preserve.txt");
+    writeFileSync(sentinel, "outside the checkout");
+    symlinkSync(join(root, "external"), join(checkout, "src-tauri", "runtime-dev"), "junction");
+    const cleaner = join(scripts, "clean-dev-runtime.ps1");
+    copyFileSync(resolve("scripts/clean-dev-runtime.ps1"), cleaner);
+    const run = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-File", cleaner], {
+      encoding: "utf8", timeout: 15_000,
+    });
+    assert.ifError(run.error);
+    assert.notEqual(run.status, 0);
+    assert.match(run.stderr, /reparse point/i);
+    assert.equal(readFileSync(sentinel, "utf8"), "outside the checkout");
   } finally {
     const resolved = resolve(root);
     assert.ok(resolved.startsWith(resolve(tmpdir()) + sep));
@@ -84,9 +114,10 @@ function isolatedBuiltinCleanup(appData, roamingData) {
   return cleanup;
 }
 
-for (const mode of ["keep", "remove", "update", "unset", "locked-cookie", "locked-database", "linked-root", "linked-child"]) {
+for (const mode of ["keep", "remove", "update", "unset", "missing-registry", "denied-registry", "locked-cookie", "locked-database", "linked-root", "linked-child"]) {
   test(`NSIS hook in isolated storage: ${mode}`, { skip: process.platform !== "win32" }, () => {
     const root = mkdtempSync(join(tmpdir(), "whispertube-$0-uninstall-test-"));
+    const fixtureKey = `${notificationKey}.${randomUUID()}`;
     try {
       const storage = join(root, "app-data");
       const appData = mode === "linked-root" ? join(root, "redirected-root") : storage;
@@ -113,11 +144,16 @@ for (const mode of ["keep", "remove", "update", "unset", "locked-cookie", "locke
       writeFileSync(join(appData, "config.json"), "config");
       const warning = /MessageBox MB_OK\|MB_ICONEXCLAMATION \\\r?\n\s*"[^"\r\n]+"/;
       assert.match(hook, warning);
-      // Redirect only the owned storage root. Replace the warning dialog with
-      // an observable canary so a silent test cannot leave a modal window open.
-      const isolatedHook = hook.replaceAll(applicationRoot, () => quoteNsis(appData)).replace(warning,
-        'FileOpen $0 "$EXEDIR\\cleanup-warning.txt" w\n    FileWrite $0 "cleanup failed"\n    FileClose $0');
+      // Redirect the owned storage and notification identity to the fixture.
+      // Replace the warning dialog with a canary to avoid a modal in a silent test.
+      const registryCall = /^\s*System::Call '[^\r\n]*RegDeleteTreeW[^\r\n]*$/m;
+      assert.match(hook, registryCall);
+      let isolatedHook = hook.replaceAll(applicationRoot, () => quoteNsis(appData))
+        .replaceAll(notificationKey, () => fixtureKey)
+        .replace(warning, 'FileOpen $0 "$EXEDIR\\cleanup-warning.txt" w\n    FileWrite $0 "$R2"\n    FileClose $0');
+      if (mode === "denied-registry") isolatedHook = isolatedHook.replace(registryCall, '  StrCpy $R1 "5"');
       assert.ok(!isolatedHook.includes(applicationRoot));
+      assert.ok(!isolatedHook.includes(`"${notificationKey}"`));
       writeFileSync(join(root, "hooks.nsh"), isolatedHook);
       const executable = join(root, "cleanup.exe");
       const script = join(root, "cleanup.nsi");
@@ -132,6 +168,7 @@ Var UpdateMode
 !define WHISPERTUBE_TEST_NORMAL_SECTION
 !include "${quoteNsisCompiler(join(root, "hooks.nsh"))}"
 Section
+  ${mode === "missing-registry" ? "" : `WriteRegStr HKCU "${fixtureKey}" "DisplayName" "notification fixture"`}
   StrCpy $DeleteAppDataCheckboxState "${mode === "unset" ? "" : mode === "keep" ? "0" : "1"}"
   StrCpy $UpdateMode "${mode === "update" ? "1" : "0"}"
   !insertmacro NSIS_HOOK_PREUNINSTALL
@@ -162,7 +199,12 @@ finally { $fixtureLock.Dispose() }
       const keep = ["keep", "update", "unset", "linked-root"].includes(mode);
       assert.equal(existsSync(cookie), keep || mode === "locked-cookie");
       assert.equal(readFileSync(join(outside, "keep.txt"), "utf8"), "outside the storage scope");
-      assert.equal(existsSync(join(root, "cleanup-warning.txt")), locked !== null || mode.startsWith("linked-"));
+      const warningPath = join(root, "cleanup-warning.txt");
+      assert.equal(existsSync(warningPath), locked !== null || mode.startsWith("linked-") || mode === "denied-registry");
+      if (mode === "denied-registry") assert.match(readFileSync(warningPath, "utf8"), /notification identity.*Win32 error 5/);
+      const registry = spawnSync("reg.exe", ["query", `HKCU\\${fixtureKey}`, "/v", "DisplayName"], { encoding: "utf8", windowsHide: true });
+      assert.ifError(registry.error);
+      assert.equal(registry.status === 0, ["keep", "update", "unset", "denied-registry"].includes(mode), registry.stdout + registry.stderr);
       if (mode === "linked-child") {
         const parent = join(appData, "jobs", "nested");
         assert.ok(existsSync(join(parent, "external")));
@@ -170,6 +212,7 @@ finally { $fixtureLock.Dispose() }
       }
       for (const name of databaseFiles) assert.equal(existsSync(join(appData, name)), keep || mode === "locked-database", name);
     } finally {
+      spawnSync("reg.exe", ["delete", `HKCU\\${fixtureKey}`, "/f"], { windowsHide: true, timeout: 10_000 });
       const resolved = resolve(root);
       assert.ok(resolved.startsWith(resolve(tmpdir()) + "\\"));
       rmSync(resolved, { recursive: true, force: true });

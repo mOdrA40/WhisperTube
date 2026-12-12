@@ -3,6 +3,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 use tauri::{AppHandle, Manager, Runtime};
@@ -29,8 +30,11 @@ fn icon_file(directory: &Path) -> Result<PathBuf, String> {
     // A changed filename also avoids Windows retaining an old cached icon.
     let digest = format!("{:x}", Sha256::digest(ICON));
     let path = directory.join(format!("notification-{}.png", &digest[..16]));
-    match fs::read(&path) {
-        Ok(bytes) if bytes == ICON => return Ok(path),
+    let mut current = Vec::new();
+    let read = crate::durable::open_regular_read(&path)
+        .and_then(|file| file.take(ICON.len() as u64 + 1).read_to_end(&mut current));
+    match read {
+        Ok(_) if current == ICON => return Ok(path),
         Ok(_) => return Err("Ikon notifikasi berubah dan gagal verifikasi.".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("Gagal membaca ikon notifikasi: {error}")),
@@ -50,6 +54,16 @@ fn icon_file(directory: &Path) -> Result<PathBuf, String> {
     }
     result?;
     Ok(path)
+}
+
+pub(crate) fn cleanup_identity(identifier: &str) -> Result<(), String> {
+    // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), also returned for an absent key.
+    const KEY_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+    match windows_registry::CURRENT_USER.remove_tree(registry_path(identifier)?) {
+        Ok(()) => Ok(()),
+        Err(error) if error.code().0 == KEY_NOT_FOUND => Ok(()),
+        Err(error) => Err(format!("Gagal menghapus identitas notifikasi: {error}")),
+    }
 }
 
 fn register(identifier: &str, icon: &Path) -> Result<(), String> {
@@ -139,5 +153,11 @@ mod tests {
         assert_eq!(key.get_string("IconUri").unwrap(), path.to_str().unwrap());
         fs::write(&path, b"corrupt").unwrap();
         assert!(icon_file(&root).is_err());
+        drop(key);
+        cleanup_identity(&id).unwrap();
+        assert!(windows_registry::CURRENT_USER
+            .open(registry_path(&id).unwrap())
+            .is_err());
+        cleanup_identity(&id).unwrap();
     }
 }

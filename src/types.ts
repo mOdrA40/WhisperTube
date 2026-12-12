@@ -152,6 +152,7 @@ export type Segment = {
 
 export type TranscriptResult = {
   audioRecovered?: boolean;
+  audioCleanupPending?: boolean;
   historyId: number;
   title: string;
   channel: string;
@@ -202,7 +203,7 @@ export type JobCacheEntry = {
 export type HistoryPageResult = {
   items: HistoryItem[];
   hasMore: boolean;
-  totalCount: number;
+  totalCount?: number;
 };
 
 export type TranscriptionResumeStage = "download" | "audio";
@@ -212,7 +213,7 @@ export type TranscriptRequest = {
   title: string;
   channel: string;
   duration: number;
-  cookiesPath: string;
+  cookiesPath: string | null;
   backend: BackendChoice;
   computeDeviceId: string | null;
   language: string;
@@ -228,6 +229,7 @@ export interface TranscriptionNotificationCopy {
 export interface TranscriptionNotifications {
   success: TranscriptionNotificationCopy;
   completedWithNote: TranscriptionNotificationCopy;
+  cleanupPending?: TranscriptionNotificationCopy;
   failed: TranscriptionNotificationCopy;
   cancelled: TranscriptionNotificationCopy;
 }

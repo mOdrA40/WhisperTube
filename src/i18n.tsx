@@ -31,6 +31,7 @@ const english = {
   "notification.successTitle": "Transcription complete",
   "notification.noteTitle": "Completed with a note",
   "notification.noteBody": "Your transcript is ready with an audio warning. Check the coverage and recovery notes in WhisperTube.",
+  "notification.cleanupPending": "Your transcript is ready. The temporary audio could not be deleted and may still be on disk.",
   "notification.failedTitle": "Transcription failed",
   "notification.failedBody": "Open WhisperTube to see the cause and available next steps.",
   "notification.cancelledTitle": "Transcription cancelled",
@@ -333,6 +334,7 @@ const english = {
   "progress.checkpoint": "Transcribing in sections; completed progress is saved automatically…",
   "progress.loadingModel": "Loading the transcription model…",
   "progress.whisperVia": "Whisper is running via {backend}…",
+  "progress.qwenVia": "Qwen is running via {backend}…",
   "progress.finalizingResult": "Finalizing the transcript and saving history…",
   "progress.complete": "Transcription complete.",
   "progress.autoBackend": "Auto backend",
@@ -345,7 +347,7 @@ const english = {
   "progress.unavailable": "N/A",
   "transcript.complete": "Transcription complete",
   "transcript.availableAudioComplete": "Available audio transcribed",
-  "transcript.durationMismatch": "Transcribed {actual} of available audio; source metadata reports {source}. The audio may be shorter than the video. Check the source before relying on full coverage.",
+  "transcript.durationMismatch": "Transcribed {actual} of available audio. Source metadata reports {source}. Check the source before relying on full coverage.",
   "transcript.processingTime": "Time",
   "transcript.copied": "Copied",
   "transcript.copy": "Copy",
@@ -382,6 +384,7 @@ const english = {
   "error.sourceJsRuntime": "YouTube requires Node.js 22+ or Deno 2.3+. Install one, add it to PATH, then restart WhisperTube. The JavaScript runtime is not bundled with the app.",
   "error.sourceRuntime": "The video downloader is not installed. Run the setup script or reinstall the app runtime.",
   "error.sourceMetadata": "The platform returned unreadable video information. Update the app runtime and try again.",
+  "error.sourceXMultiple": "Choose a video from the X post. If /video/2 fails, append #video=2 to the original post URL for the second video, or #video=1 for the first.",
   "error.storageQuotaExceeded": "WhisperTube job storage has reached its 20 GiB safety limit. Review unfinished jobs in Settings or delete old history to free space.",
 } as const;
 
@@ -406,6 +409,7 @@ const messages: Record<UiLanguage, Record<TranslationKey, string>> = {
     "notification.successTitle": "Transkripsi selesai",
     "notification.noteTitle": "Selesai dengan catatan",
     "notification.noteBody": "Transkrip siap dengan catatan audio. Periksa cakupan dan catatan pemulihannya di WhisperTube.",
+    "notification.cleanupPending": "Transkrip siap. Audio sementara gagal dihapus dan mungkin masih tersimpan di perangkat.",
     "notification.failedTitle": "Transkripsi gagal",
     "notification.failedBody": "Buka WhisperTube untuk melihat penyebab dan langkah yang tersedia.",
     "notification.cancelledTitle": "Transkripsi dibatalkan",
@@ -706,6 +710,7 @@ const messages: Record<UiLanguage, Record<TranslationKey, string>> = {
     "progress.checkpoint": "Transkripsi per bagian; progres selesai disimpan otomatis…",
     "progress.loadingModel": "Memuat model transkripsi…",
     "progress.whisperVia": "Whisper berjalan melalui {backend}…",
+    "progress.qwenVia": "Qwen berjalan melalui {backend}…",
     "progress.finalizingResult": "Merapikan transkrip dan menyimpan riwayat…",
     "progress.complete": "Transkripsi selesai.",
     "progress.autoBackend": "Backend Auto",
@@ -718,7 +723,7 @@ const messages: Record<UiLanguage, Record<TranslationKey, string>> = {
     "progress.unavailable": "N/A",
   "transcript.complete": "Transkripsi selesai",
   "transcript.availableAudioComplete": "Audio yang tersedia telah ditranskripsi",
-  "transcript.durationMismatch": "Audio yang ditranskripsi berdurasi {actual}; metadata sumber menyebut {source}. Audio bisa lebih pendek daripada video. Periksa sumber sebelum mengandalkan cakupan penuh.",
+  "transcript.durationMismatch": "Durasi audio yang ditranskripsi {actual}. Metadata sumber mencantumkan {source}. Periksa sumber untuk memastikan seluruh bagian tercakup.",
   "transcript.processingTime": "Waktu proses",
     "transcript.copied": "Tersalin",
     "transcript.copy": "Salin",
@@ -755,6 +760,7 @@ const messages: Record<UiLanguage, Record<TranslationKey, string>> = {
     "error.sourceJsRuntime": "YouTube memerlukan Node.js 22+ atau Deno 2.3+. Pasang salah satunya, tambahkan ke PATH, lalu mulai ulang WhisperTube. Runtime JavaScript tidak dibundel dengan aplikasi.",
     "error.sourceRuntime": "Downloader video belum terpasang. Jalankan script setup atau pasang ulang runtime aplikasi.",
     "error.sourceMetadata": "Platform mengirim informasi video yang tidak bisa dibaca. Perbarui runtime aplikasi lalu coba lagi.",
+    "error.sourceXMultiple": "Pilih video dari postingan X. Jika /video/2 gagal, tambahkan #video=2 di akhir URL postingan asli untuk video kedua atau #video=1 untuk video pertama.",
     "error.storageQuotaExceeded": "Penyimpanan job WhisperTube sudah mencapai batas keamanan 20 GiB. Tinjau job belum selesai di Pengaturan atau hapus history lama untuk mengosongkan ruang.",
   },
   zh: {
@@ -770,6 +776,7 @@ const messages: Record<UiLanguage, Record<TranslationKey, string>> = {
     "notification.successTitle": "转录完成",
     "notification.noteTitle": "已完成，请留意",
     "notification.noteBody": "转录结果已就绪，但有音频提示。请在 WhisperTube 中检查覆盖范围和恢复说明。",
+    "notification.cleanupPending": "转录结果已就绪。临时音频删除失败，可能仍保存在设备上。",
     "notification.failedTitle": "转录失败",
     "notification.failedBody": "打开 WhisperTube 查看原因及可用的后续操作。",
     "notification.cancelledTitle": "转录已取消",
@@ -1070,6 +1077,7 @@ const messages: Record<UiLanguage, Record<TranslationKey, string>> = {
     "progress.checkpoint": "分段转录中，已完成的进度会自动保存…",
     "progress.loadingModel": "正在加载转录模型…",
     "progress.whisperVia": "Whisper 正在通过 {backend} 运行…",
+    "progress.qwenVia": "Qwen 正在通过 {backend} 运行…",
     "progress.finalizingResult": "正在整理转录文本并保存历史记录…",
     "progress.complete": "转录完成。",
     "progress.autoBackend": "自动后端",
@@ -1082,7 +1090,7 @@ const messages: Record<UiLanguage, Record<TranslationKey, string>> = {
     "progress.unavailable": "不可用",
   "transcript.complete": "转录完成",
   "transcript.availableAudioComplete": "已转录可用音频",
-  "transcript.durationMismatch": "已转录的音频时长为 {actual}，来源元数据时长为 {source}。音频可能短于视频。依赖完整覆盖前请检查来源。",
+  "transcript.durationMismatch": "已转录的音频时长为 {actual}，来源元数据时长为 {source}。请检查来源以确认是否完整覆盖。",
   "transcript.processingTime": "处理时间",
     "transcript.copied": "已复制",
     "transcript.copy": "复制",
@@ -1119,6 +1127,7 @@ const messages: Record<UiLanguage, Record<TranslationKey, string>> = {
     "error.sourceJsRuntime": "YouTube 需要 Node.js 22+ 或 Deno 2.3+。请安装其中之一并加入 PATH，然后重启 WhisperTube。应用不包含 JavaScript 运行环境。",
     "error.sourceRuntime": "视频下载器尚未安装。请运行设置脚本或重新安装应用运行环境。",
     "error.sourceMetadata": "该平台返回的视频信息无法读取。请更新应用运行环境后重试。",
+    "error.sourceXMultiple": "请选择 X 帖子中的视频。如果 /video/2 无效，请在原帖网址末尾添加 #video=2 选择第二个视频，或添加 #video=1 选择第一个视频。",
     "error.storageQuotaExceeded": "WhisperTube 任务存储已达到 20 GiB 安全上限。请在设置中检查未完成的任务，或删除旧历史记录以释放空间。",
   },
 };
@@ -1281,6 +1290,9 @@ export function getProgressMessage(
   if (messageKey) return t(messageKey);
   if (progress.messageCode === "backend_fallback") {
     return t("progress.backendFallback", { backend: actualBackend.toUpperCase() });
+  }
+  if (progress.messageCode === "qwen_via") {
+    return t("progress.qwenVia", { backend: actualBackend.toUpperCase() });
   }
   if (progress.messageCode === "whisper_via" && progress.backend) {
     return t("progress.whisperVia", { backend: actualBackend.toUpperCase() });

@@ -78,6 +78,7 @@ export function TranscriptCard({
 
       {transcriptAvailable && isQwenModel(result.model) && <p className="warning-inline" role="note">{t("controls.qwenTiming")}</p>}
       {result.audioRecovered && <p role="status" className="warning-inline">{t("source.audioRecovered")}</p>}
+      {result.audioCleanupPending && <p role="status" className="warning-inline">{t("history.filePending")}</p>}
       {durationMismatch && (
         <p role="status" className="warning-inline">
           {t("transcript.durationMismatch", {
@@ -102,6 +103,7 @@ export function TranscriptCard({
       <div className="segments">
         {transcriptAvailable && filteredSegments.length > 0 ? (
           <Virtuoso
+            key={result.historyId}
             className="transcript-virtual-list"
             data={filteredSegments}
             itemContent={(_, segment) => (

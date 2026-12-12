@@ -25,6 +25,10 @@ impl CookieJar {
         source: Option<&str>,
         cancelled: &AtomicBool,
     ) -> Result<Self, String> {
+        if source.is_none_or(str::is_empty) {
+            crate::io_cancel::check(cancelled)?;
+            return Ok(Self::default());
+        }
         Self::copy_in(
             &crate::paths::app_data_dir(app)?.join("cookie-jars"),
             source,

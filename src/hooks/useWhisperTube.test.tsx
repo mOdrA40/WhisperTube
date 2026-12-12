@@ -1,6 +1,7 @@
-import { act, configure, getConfig, renderHook, waitFor } from "@testing-library/react";
+import { act, configure, fireEvent, getConfig, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import App from "../App";
 import { I18nProvider } from "../i18n";
 import type { ModelInfo, SystemStatus, TranscriptResult, TranscriptionNotifications, VideoMetadata } from "../types";
 import { useWhisperTube } from "./useWhisperTube";
@@ -280,6 +281,7 @@ describe("useWhisperTube", () => {
     expect(notifications).toEqual({
       success: { title: expect.any(String), body: message },
       completedWithNote: { title: expect.any(String), body: expect.any(String) },
+      cleanupPending: { title: expect.any(String), body: expect.any(String) },
       failed: { title: expect.any(String), body: expect.any(String) },
       cancelled: { title: expect.any(String), body: expect.any(String) },
     });
@@ -323,7 +325,7 @@ describe("useWhisperTube", () => {
     expect(unlisten).toHaveBeenCalledOnce();
   });
 
-  it("ticks the visible elapsed time once per second and stops when inference completes", async () => {
+  it("reports the start and final elapsed time without ticking the full workspace", async () => {
     let finish!: (value: TranscriptResult) => void;
     services.startTranscription.mockReturnValueOnce(new Promise<TranscriptResult>((resolve) => { finish = resolve; }));
     const { result, unmount } = renderHook(() => useWhisperTube(), { wrapper });
@@ -339,6 +341,7 @@ describe("useWhisperTube", () => {
       const operationId = services.startTranscription.mock.calls[0][2];
       act(() => emit({ ...result.current.progress, operationId, stage: "transcribing", backend: "vulkan", percent: 64 }));
       expect(result.current.transcriptionElapsedMs).toBe(0);
+      expect(result.current.transcriptionStartedAt).toBe(0);
       act(() => emit({ ...result.current.progress, backend: null, percent: 60 }));
       expect(result.current.progress).toMatchObject({ backend: "vulkan", percent: 64 });
       act(() => emit({ ...result.current.progress, backend: "cpu", percent: 70 }));
@@ -346,10 +349,11 @@ describe("useWhisperTube", () => {
       act(() => vi.advanceTimersByTime(999));
       expect(result.current.transcriptionElapsedMs).toBe(0);
       act(() => vi.advanceTimersByTime(1));
-      expect(result.current.transcriptionElapsedMs).toBe(1000);
+      expect(result.current.transcriptionElapsedMs).toBe(0);
       await act(async () => { finish(transcript); await pending; });
       act(() => emit({ ...result.current.progress, operationId, stage: "transcribing", percent: 87 }));
       expect(vi.getTimerCount()).toBe(0);
+      expect(result.current.transcriptionStartedAt).toBeNull();
       expect(services.getSystemStatus).toHaveBeenCalledOnce();
       expect(services.getJobStorageUsage).toHaveBeenCalledOnce();
       act(() => vi.advanceTimersByTime(5000));
@@ -462,12 +466,12 @@ describe("useWhisperTube", () => {
     await act(async () => result.current.inspectVideo());
     if (free === 8192) {
       expect(result.current.vramWarning).toBeNull();
-      expect(result.current.modelDownloadBlockReasons).toEqual({});
+      expect(result.current.modelDownloadBlocked).toBe(false);
       expect(result.current.canStart).toBe(true);
     } else {
       expect(result.current.vramWarning).toContain(free === "missing" ? "CUDA device is unavailable" : free === 0 ? "but only 0.0 GB" : "VRAM could not be read");
-      expect(result.current.modelDownloadBlockReasons.base).toBe(result.current.vramWarning);
-      expect(result.current.canStart).toBe(false);
+      expect(result.current.modelDownloadBlocked).toBe(free === "missing");
+      expect(result.current.canStart).toBe(free !== "missing");
     }
   });
 
@@ -628,8 +632,10 @@ describe("useWhisperTube", () => {
     expect(services.resetUserData).toHaveBeenCalledOnce();
   });
 
-  it.each(["operation_conflict", "backend_error"])("handles a resume lookup rejected with %s", async (code) => {
-    services.getTranscriptionResumeStage.mockRejectedValueOnce({ code, detail: "fixture lookup failure" });
+  it.each(["operation_conflict", "backend_error"])("retries a failed resume lookup (%s) after checking the same video again", async (code) => {
+    services.getTranscriptionResumeStage
+      .mockRejectedValueOnce({ code, detail: "fixture lookup failure" })
+      .mockResolvedValue("audio");
     const { result } = renderHook(() => useWhisperTube(), { wrapper });
     await waitFor(() => expect(result.current.system).toEqual(system));
     act(() => result.current.setUrl(metadata.webpageUrl));
@@ -638,6 +644,13 @@ describe("useWhisperTube", () => {
     expect(result.current.operationActive).toBe(false);
     expect(result.current.error).toBe(code === "operation_conflict" ? null : "fixture lookup failure");
     expect(result.current.canStart).toBe(true);
+    expect(result.current.resumeStage).toBeNull();
+    expect(services.getTranscriptionResumeStage).toHaveBeenCalledOnce();
+
+    await act(async () => result.current.inspectVideo());
+
+    expect(services.getTranscriptionResumeStage).toHaveBeenCalledTimes(2);
+    expect(result.current.resumeStage).toBe("audio");
   });
 
   it("ignores a late resume lookup for a different video", async () => {
@@ -874,7 +887,7 @@ describe("useWhisperTube", () => {
     expect(result.current.canStart).toBe(false);
   });
 
-  it.each([["media_source_blocked", "refused this request"], ["media_source_extractor", "could not read"]])("localizes structured IPC error %s", async (code, text) => {
+  it.each([["media_source_blocked", "refused this request"], ["media_source_extractor", "could not read"], ["media_source_x_multiple", "#video=2"]])("localizes structured IPC error %s", async (code, text) => {
     services.inspectMedia.mockRejectedValueOnce({ code, detail: "native detail" });
     const { result } = renderHook(() => useWhisperTube(), { wrapper });
     await waitFor(() => expect(result.current.system).toEqual(system));
@@ -1000,6 +1013,21 @@ describe("useWhisperTube", () => {
 
     expect(result.current.history).toEqual([]);
     expect(result.current.error).toContain("Database tidak tersedia");
+  });
+
+  it.each(["Settings", "Transcribe"])("re-checks components when clicked in %s", async (page) => {
+    services.getSystemStatus.mockResolvedValue({ ...system, recommendedBackend: "cuda" });
+    render(<App />, { wrapper });
+    await waitFor(() => expect(services.listModels).toHaveBeenCalledOnce());
+
+    if (page === "Settings") fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const refreshButton = await screen.findByRole("button", { name: "Re-check components" });
+    await waitFor(() => expect((refreshButton as HTMLButtonElement).disabled).toBe(false));
+    await act(async () => { fireEvent.click(refreshButton); });
+
+    expect(services.getSystemStatus).toHaveBeenCalledTimes(2);
+    expect(services.listModels).toHaveBeenCalledTimes(2);
+    expect(services.listHistory).toHaveBeenCalledTimes(2);
   });
 
   it("surfaces a manual refresh failure instead of leaking an unhandled rejection", async () => {

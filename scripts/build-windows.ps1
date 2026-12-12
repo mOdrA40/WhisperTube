@@ -2,34 +2,8 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-foreach ($required in @(
-    'src-tauri\runtime\windows\yt-dlp.exe',
-    'src-tauri\runtime\windows\ffmpeg.exe',
-    'src-tauri\runtime\windows\cpu\whisper-cli.exe',
-    'src-tauri\runtime\windows\cpu\whisper.dll'
-)) {
-    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
-        throw "Runtime belum lengkap: $required. Jalankan .\scripts\setup-windows.ps1 terlebih dahulu."
-    }
-}
-
-$allowedRuntimeFiles = @(
-    'yt-dlp.exe',
-    'ffmpeg.exe',
-    'cpu\.gitkeep',
-    'cpu\whisper-cli.exe',
-    'cpu\whisper.dll',
-    'cuda\.gitkeep',
-    '.gitkeep'
-)
-$unexpectedRuntimeFiles = Get-ChildItem -LiteralPath 'src-tauri\runtime\windows' -Recurse -File -Force |
-    ForEach-Object {
-        $relative = $_.FullName.Substring((Join-Path $Root 'src-tauri\runtime\windows').Length + 1)
-        if ($relative -like 'cpu\ggml*.dll') { return }
-        if ($allowedRuntimeFiles -notcontains $relative) { $relative }
-    }
-if ($unexpectedRuntimeFiles) {
-    throw "Runtime Windows berisi file yang tidak diizinkan untuk bundle: $($unexpectedRuntimeFiles -join ', '). Jalankan setup ulang untuk membuat runtime minimal."
+if (-not (Test-Path -LiteralPath 'node_modules\@tauri-apps\cli\tauri.js' -PathType Leaf)) {
+    throw 'Tauri CLI belum terpasang. Jalankan npm ci atau .\scripts\setup-windows.ps1.'
 }
 
 $buildArgs = @('--bundles', 'nsis')

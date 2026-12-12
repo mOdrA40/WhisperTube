@@ -75,8 +75,10 @@ The privileged helper rechecks the exact version and package status while
 holding the dpkg frontend lock. If APT or another package manager holds the
 lock, wait for it to finish and retry the update in WhisperTube. If the
 installed version changed, restart WhisperTube before trying again.
-Closing the polkit dialog cancels the attempt. If the desktop has no polkit
-agent, the official .deb can be installed through the system package manager.
+Closing the polkit dialog cancels the attempt. If `pkexec` is missing, the updater
+uses `sudo`, which can ask for a password when WhisperTube has a controlling
+terminal. For desktop sessions without an available authorization prompt, the
+official .deb can be installed through the system package manager.
 
 On macOS, installations update in place when permissions allow it. For
 `/Applications/WhisperTube.app` owned by root, the application obtains

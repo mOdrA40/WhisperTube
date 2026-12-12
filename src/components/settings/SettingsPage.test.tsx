@@ -21,7 +21,6 @@ function renderSettingsPage(overrides: Partial<SettingsPageProps> = {}) {
       vramRequiredMb: 2048,
       installed: true,
     }],
-    modelDownloadBlockReasons: {},
     busy: false,
     resettingData: false,
     historyTotalCount: 3,
@@ -124,7 +123,7 @@ describe("SettingsPage local data reset", () => {
     fireEvent.click(screen.getByRole("button", { name: "Download" }));
     expect(onDownloadModel).toHaveBeenCalledWith("qwen3-asr-1.7b-q8_0");
   });
-  it("can delete unusable Whisper weights when redownload is blocked", async () => {
+  it("can delete or redownload unusable Whisper weights", async () => {
     const { props } = renderSettingsPage({
       models: [{
         id: "base",
@@ -135,9 +134,8 @@ describe("SettingsPage local data reset", () => {
         installed: false,
         weightsPresent: true,
       }],
-      modelDownloadBlockReasons: { base: "Insufficient VRAM" },
     });
-    expect((screen.getByRole("button", { name: "Download" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Download" }) as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Delete model" }));
     const dialog = screen.getByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete model" }));

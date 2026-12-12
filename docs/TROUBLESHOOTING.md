@@ -120,16 +120,25 @@ Windows, run:
 On macOS or Linux, run the corresponding setup-macos.sh or setup-linux.sh
 script from a terminal that has Bash. The setup scripts verify downloaded
 runtime files and run a version self-check before activation.
+If an older macOS or Linux setup left staging files or backend backups inside
+the active runtime, setup moves them to a sibling `macos.legacy-staging.*` or
+`linux.legacy-staging.*` directory and reports its path. If the active `cpu` or
+`metal` directory is missing, setup restores its sole `*.backup.*/previous`
+directory before preparing a new runtime.
 
-Windows CPU/CUDA development setup activates verified staging with directory
-renames on the runtime volume. If activation fails, it restores the old runtime.
-If restoration is blocked, the error reports a retained `.cpu-backup-*` or
-`.cuda-backup-*` directory beside the runtime. Preserve that backup until the
-old runtime has been recovered; temporary-download cleanup does not delete it.
-Cleanup warnings also report any staging/backup directory that needs attention.
-Resolve CPU leftovers in the bundled runtime tree before packaging: the bundle
-allowlist rejects them. CUDA helper backups stay in the separate runtime-dev
-tree and are not bundled.
+Windows setup activates verified staging with directory renames on the runtime
+volume. If the run is interrupted and `src-tauri/runtime/windows` is missing,
+the next run restores `.windows-backup-pending` or a single `.windows-backup-*`
+directory before downloading. If several older backups exist and no pending
+backup identifies the interrupted transaction, setup lists the candidates and
+stops. Restore the intended backup as `src-tauri/runtime/windows`, then retry.
+Windows setup also migrates `.cpu-backup-*` and `.cpu-staging-*` directories from
+older CPU-only setups. It restores a sole backup if `windows/cpu` is missing and
+moves remaining entries to `.windows-backup-legacy-*` beside `windows`. If an
+active backend is missing and has multiple legacy backups, setup lists them and
+stops. Restore the intended backend directory, then rerun setup.
+The separate CUDA helper reports a retained `.cuda-backup-*` directory in
+`runtime-dev` if it cannot restore the previous CUDA engine.
 
 ## Tauri linker or MSVC errors on Windows
 
@@ -167,15 +176,35 @@ network. Metadata inspection retries only recognized transient failures and
 has a bounded 45-second process timeout. A login-protected source may require
 an imported cookies file.
 
+## A download from X or another HLS source stops
+
+If X lists multiple videos but rejects a link ending in `/video/2`, paste the
+original post URL into WhisperTube and append `#video=2` to select the second
+entry. Use `#video=1` for the first. Keep the selection on retries.
+
+When a media segment cannot be opened, WhisperTube lets FFmpeg retry that
+segment once. A skipped or incomplete segment can leave a playable file with
+missing audio. WhisperTube rejects detected gaps and discards the incomplete
+download. If this happens again, check whether the source is still accessible
+and inspect the link again. This check runs before transcription.
+
+On VK, WhisperTube ranks audio properties before the source format. This lets
+it use a standalone audio file when the segmented version decodes only partly.
+
 ## A just-ended YouTube replay cannot be transcribed yet
 
 WhisperTube accepts YouTube `post_live` replays when the stream has ended and
 duration is known, including members-only replays accessible with imported
 cookies. Cookies grant access; they do not make unfinished media complete.
-The app transcribes valid available audio even when it is shorter than the
-video metadata. A result warning shows actual audio coverage and the source
-duration; it does not imply full video coverage. For example, 1:03:00 of audio
-from a 1:03:08 source is accepted with a warning. If you need the complete
+The app measures the downloaded replay locally before converting it to WAV.
+This adds a decoding pass without downloading the audio again. A replay can
+contain more or less audio than the provisional duration suggests. For example,
+1:14:45 of audio from a source reporting 1:14:29 is accepted with a warning.
+Fresh replays may use many small DASH fragments. WhisperTube requests up to
+four fragments concurrently, but speeds can still vary. When YouTube reports
+enough track information, WhisperTube prefers direct HTTPS audio in the same
+language and codec with at least the inspected quality, bitrate, sample rate
+and channel count. Otherwise it can use segmented audio. If you need the complete
 replay, wait for YouTube processing and inspect again. Missing fragments,
 decode errors, invalid/over-limit audio, and active/upcoming streams are still
 rejected.

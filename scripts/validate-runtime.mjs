@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { verifyPinnedFfmpeg, verifyPinnedYtDlp, verifyWhisperRuntime } from "./runtime-integrity.mjs";
+import { runtimePins, verifyPinnedFfmpeg, verifyPinnedYtDlp, verifyWhisperRuntime } from "./runtime-integrity.mjs";
 
 const platform = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux";
 const root = join(process.cwd(), "src-tauri", "runtime", platform);
@@ -65,6 +65,7 @@ function allowed(relativePath) {
     return value === "cpu/.gitkeep"
       || value === "cpu/whisper-cli.exe"
       || value === "cpu/whisper.dll"
+      || runtimePins.whisper.windowsCpuRedistributable.some((name) => value === `cpu/${name}`)
       || value === "cuda/.gitkeep"
       || /^cpu\/ggml.*\.dll$/i.test(value);
   }

@@ -31,6 +31,7 @@ impl From<String> for ErrorPayload {
             "media_source_js_runtime",
             "media_source_runtime",
             "media_source_metadata",
+            "media_source_x_multiple",
             "operation_conflict",
             "job_finalizing",
             "storage_quota_exceeded",
@@ -260,6 +261,8 @@ pub struct Segment {
 pub struct TranscriptResult {
     #[serde(default)]
     pub audio_recovered: bool,
+    #[serde(default)]
+    pub audio_cleanup_pending: bool,
     pub history_id: i64,
     pub title: String,
     pub channel: String,
@@ -338,7 +341,8 @@ pub struct HistoryItem {
 pub struct HistoryPageResult {
     pub items: Vec<HistoryItem>,
     pub has_more: bool,
-    pub total_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<i64>,
 }
 
 #[derive(Serialize, Debug)]

@@ -35,7 +35,6 @@ type SettingsPageProps = {
   cookiesPath: string;
   system: SystemStatus | null;
   models: ModelInfo[];
-  modelDownloadBlockReasons: Record<string, string>;
   busy: boolean;
   resettingData: boolean;
   historyTotalCount: number;
@@ -75,7 +74,6 @@ export function SettingsPage({
   cookiesPath,
   system,
   models,
-  modelDownloadBlockReasons,
   busy,
   resettingData,
   historyTotalCount,
@@ -604,15 +602,11 @@ export function SettingsPage({
                 <span>
                   {getModelCopy(model, t).description} • {model.sizeMb} MB • {t("controls.memoryEstimate", { memory: formatMemory(model.vramRequiredMb, t("hardware.notDetected")) })}
                 </span>
-                {modelDownloadBlockReasons[model.id] && (
-                  <small className="model-download-block-reason">{modelDownloadBlockReasons[model.id]}</small>
-                )}
               </div>
               {!model.installed && model.weightsPresent && !downloadingModel[model.id] && (
                 <button type="button" className="secondary-button compact"
                   onClick={() => onDownloadModel(model.id)}
-                  disabled={modelDownloadActive || busy || Boolean(modelDownloadBlockReasons[model.id])}
-                  title={modelDownloadBlockReasons[model.id]}>
+                  disabled={modelDownloadActive || busy}>
                   <DownloadSimpleIcon aria-hidden="true" size={15} /> {t("settings.download")}
                 </button>
               )}
@@ -659,8 +653,7 @@ export function SettingsPage({
                   type="button"
                   className="secondary-button compact"
                   onClick={() => onDownloadModel(model.id)}
-                  disabled={modelDownloadActive || busy || Boolean(modelDownloadBlockReasons[model.id])}
-                  title={modelDownloadBlockReasons[model.id]}
+                  disabled={modelDownloadActive || busy}
                 >
                   <DownloadSimpleIcon aria-hidden="true" size={15} /> {t("settings.download")}
                 </button>

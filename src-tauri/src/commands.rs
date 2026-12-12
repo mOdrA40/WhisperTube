@@ -113,13 +113,18 @@ pub async fn discard_job_cache(
 }
 
 #[tauri::command]
-pub async fn system_status(app: AppHandle) -> CommandResult<SystemStatus> {
+pub async fn system_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CommandResult<SystemStatus> {
     crate::wait_for_startup(&app).await;
-    Ok(
-        tokio::task::spawn_blocking(move || system::system_status(&app))
-            .await
-            .map_err(|error| format!("Pemeriksaan sistem gagal dijalankan: {error}"))??,
-    )
+    let runtime_access = state.runtime_access.clone().read_owned().await;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _runtime_access = runtime_access;
+        system::system_status(&app)
+    })
+    .await
+    .map_err(|error| format!("Pemeriksaan sistem gagal dijalankan: {error}"))??)
 }
 
 #[tauri::command]
@@ -137,14 +142,17 @@ pub async fn job_storage_usage(app: AppHandle, state: State<'_, AppState>) -> Co
 #[tauri::command]
 pub async fn list_models(
     app: AppHandle,
+    state: State<'_, AppState>,
     qwen_runtime: Option<bool>,
 ) -> CommandResult<Vec<ModelInfo>> {
     crate::wait_for_startup(&app).await;
-    Ok(
-        tokio::task::spawn_blocking(move || models::list_models(&app, qwen_runtime))
-            .await
-            .map_err(|error| format!("Pembacaan model gagal dijalankan: {error}"))??,
-    )
+    let runtime_access = state.runtime_access.clone().read_owned().await;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _runtime_access = runtime_access;
+        models::list_models(&app, qwen_runtime)
+    })
+    .await
+    .map_err(|error| format!("Pembacaan model gagal dijalankan: {error}"))??)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -156,30 +164,35 @@ pub async fn download_model(
     operation_id: Option<String>,
 ) -> CommandResult<()> {
     crate::wait_for_startup(&app).await;
-    if operation_id.as_ref().is_some_and(|id| id.len() > 64) {
-        return Err("Identitas unduhan model tidak valid.".into());
-    }
-    let operation = OperationGuard::reserve_model_download(&state, model_id.clone())?;
-    let preflight_app = app.clone();
-    let preflight_model = model_id.clone();
-    let preflight_cancelled = state.model_cancelled.clone();
-    let _operation = run_preflight(operation, state.model_cancelled.clone(), move || {
-        models::ensure_download_supported(
-            &preflight_app,
-            &preflight_model,
-            compute_device_id.as_deref(),
-            &preflight_cancelled,
-        )
+    validate_progress_operation_id(operation_id.as_deref())?;
+    let operation =
+        OperationGuard::reserve_model_download(&state, model_id.clone(), operation_id.as_deref())?;
+    let access = state.runtime_access.clone();
+    let cancelled = state.model_cancelled.clone();
+    // The task owns the reservation and runtime lock until any blocking
+    // activation finishes, even if the IPC caller drops its reply.
+    Ok(tokio::spawn(async move {
+        let _runtime_access = if crate::qwen::is_qwen(&model_id) {
+            Some(access.write_owned().await)
+        } else {
+            None
+        };
+        let preflight_app = app.clone();
+        let preflight_model = model_id.clone();
+        let preflight_cancelled = cancelled.clone();
+        let _operation = run_preflight(operation, cancelled.clone(), move || {
+            models::ensure_download_supported(
+                &preflight_app,
+                &preflight_model,
+                compute_device_id.as_deref(),
+                &preflight_cancelled,
+            )
+        })
+        .await?;
+        models::download_model(app, model_id, cancelled, operation_id.as_deref()).await
     })
-    .await?;
-    let result = models::download_model(
-        app,
-        model_id,
-        state.model_cancelled.clone(),
-        operation_id.as_deref(),
-    )
-    .await;
-    Ok(result?)
+    .await
+    .map_err(|error| format!("Unduhan model gagal dijalankan: {error}"))??)
 }
 
 #[tauri::command]
@@ -190,15 +203,21 @@ pub async fn install_cuda_engine(
 ) -> CommandResult<()> {
     crate::wait_for_startup(&app).await;
     validate_progress_operation_id(operation_id.as_deref())?;
-    let operation = OperationGuard::reserve_runtime_install(&state, "cuda".into())?;
-    let preflight_cancelled = state.runtime_cancelled.clone();
-    let _operation = run_preflight(operation, state.runtime_cancelled.clone(), move || {
-        system::ensure_cuda_install_supported(Some(&preflight_cancelled))
+    let operation =
+        OperationGuard::reserve_runtime_install(&state, "cuda".into(), operation_id.as_deref())?;
+    let access = state.runtime_access.clone();
+    let cancelled = state.runtime_cancelled.clone();
+    Ok(tokio::spawn(async move {
+        let _runtime_access = access.write_owned().await;
+        let preflight_cancelled = cancelled.clone();
+        let _operation = run_preflight(operation, cancelled.clone(), move || {
+            system::ensure_cuda_install_supported(Some(&preflight_cancelled))
+        })
+        .await?;
+        models::install_cuda_engine(app, cancelled, operation_id).await
     })
-    .await?;
-    let result =
-        models::install_cuda_engine(app, state.runtime_cancelled.clone(), operation_id).await;
-    Ok(result?)
+    .await
+    .map_err(|error| format!("Pemasangan CUDA gagal dijalankan: {error}"))??)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -210,15 +229,21 @@ pub async fn install_accelerator(
 ) -> CommandResult<()> {
     crate::wait_for_startup(&app).await;
     validate_progress_operation_id(operation_id.as_deref())?;
-    let operation = OperationGuard::reserve_runtime_install(&state, backend.clone())?;
-    let preflight_backend = backend.clone();
-    let _operation = run_preflight(operation, state.runtime_cancelled.clone(), move || {
-        accelerators::ensure_install_memory(&preflight_backend)
+    let operation =
+        OperationGuard::reserve_runtime_install(&state, backend.clone(), operation_id.as_deref())?;
+    let access = state.runtime_access.clone();
+    let cancelled = state.runtime_cancelled.clone();
+    Ok(tokio::spawn(async move {
+        let _runtime_access = access.write_owned().await;
+        let preflight_backend = backend.clone();
+        let _operation = run_preflight(operation, cancelled.clone(), move || {
+            accelerators::ensure_install_memory(&preflight_backend)
+        })
+        .await?;
+        accelerators::install(app, backend, cancelled, operation_id).await
     })
-    .await?;
-    let result =
-        accelerators::install(app, backend, state.runtime_cancelled.clone(), operation_id).await;
-    Ok(result?)
+    .await
+    .map_err(|error| format!("Pemasangan akselerator gagal dijalankan: {error}"))??)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -241,8 +266,10 @@ pub async fn delete_model(
 pub async fn reset_user_data(app: AppHandle, state: State<'_, AppState>) -> CommandResult<()> {
     crate::wait_for_startup(&app).await;
     let operation = OperationGuard::reserve_data_reset(&state)?;
+    let runtime_access = state.runtime_access.clone().write_owned().await;
     Ok(tokio::task::spawn_blocking(move || {
         let _operation = operation;
+        let _runtime_access = runtime_access;
         user_data::reset(&app)
     })
     .await
@@ -254,9 +281,11 @@ pub async fn inspect_local_audio(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
+    operation_id: Option<String>,
 ) -> CommandResult<VideoMetadata> {
     crate::wait_for_startup(&app).await;
-    let operation = OperationGuard::reserve_inspecting(&state)?;
+    validate_progress_operation_id(operation_id.as_deref())?;
+    let operation = OperationGuard::reserve_inspecting(&state, operation_id.as_deref())?;
     let active_pid = state.active_pid.clone();
     let cancelled = state.inspect_cancelled.clone();
     Ok(tokio::task::spawn_blocking(move || {
@@ -273,15 +302,18 @@ pub async fn inspect_media(
     state: State<'_, AppState>,
     url: String,
     cookies_path: Option<String>,
+    operation_id: Option<String>,
 ) -> CommandResult<VideoMetadata> {
     crate::wait_for_startup(&app).await;
-    let _operation = OperationGuard::reserve_inspecting(&state)?;
+    validate_progress_operation_id(operation_id.as_deref())?;
+    let operation = OperationGuard::reserve_inspecting(&state, operation_id.as_deref())?;
     Ok(sources::inspect_media(
         app,
         url,
         cookies_path,
         state.active_pid.clone(),
         state.inspect_cancelled.clone(),
+        operation,
     )
     .await?)
 }
@@ -336,7 +368,7 @@ pub async fn start_transcription(
 ) -> CommandResult<TranscriptResult> {
     crate::wait_for_startup(&app).await;
     validate_progress_operation_id(operation_id.as_deref())?;
-    let mut job_guard = JobGuard::reserve(&state)?;
+    let mut job_guard = JobGuard::reserve(&state, operation_id.as_deref())?;
     let active_pid = state.active_pid.clone();
     let cancelled = state.cancelled.clone();
     let capability_probe = state.capability_probe.clone();
@@ -377,8 +409,9 @@ fn validate_progress_operation_id(operation_id: Option<&str>) -> Result<(), Stri
 }
 
 #[tauri::command]
-pub fn cancel_job(state: State<'_, AppState>) -> CommandResult<()> {
-    OperationGuard::request_cancel(&state)?;
+pub fn cancel_job(state: State<'_, AppState>, operation_id: Option<String>) -> CommandResult<()> {
+    validate_progress_operation_id(operation_id.as_deref())?;
+    OperationGuard::request_cancel(&state, operation_id.as_deref())?;
     Ok(())
 }
 
@@ -387,12 +420,13 @@ pub async fn list_history(
     app: AppHandle,
     state: State<'_, AppState>,
     before_id: Option<i64>,
+    include_count: Option<bool>,
 ) -> CommandResult<HistoryPageResult> {
     crate::wait_for_startup(&app).await;
     let operation = OperationGuard::reserve_history_read(&state)?;
     Ok(tokio::task::spawn_blocking(move || {
         let _operation = operation;
-        history::list_history(&app, before_id)
+        history::list_history(&app, before_id, include_count.unwrap_or(true))
     })
     .await
     .map_err(|error| format!("Pembacaan history gagal dijalankan: {error}"))??)
@@ -559,9 +593,9 @@ mod tests {
             let state = AppState::default();
             let model = kind.starts_with("model");
             let operation = if model {
-                OperationGuard::reserve_model_download(&state, kind.into()).unwrap()
+                OperationGuard::reserve_model_download(&state, kind.into(), None).unwrap()
             } else {
-                OperationGuard::reserve_runtime_install(&state, kind.into()).unwrap()
+                OperationGuard::reserve_runtime_install(&state, kind.into(), None).unwrap()
             };
             let cancelled = if model {
                 state.model_cancelled.clone()
@@ -577,7 +611,7 @@ mod tests {
             }));
             waiting.await.unwrap();
             assert!(OperationGuard::reserve_model_delete(&state, "base".into()).is_err());
-            OperationGuard::request_cancel(&state).unwrap();
+            OperationGuard::request_cancel(&state, None).unwrap();
             release.send(()).unwrap();
             let result = worker.await.unwrap();
             assert!(result.err().unwrap().contains("dibatalkan"), "{kind}");
@@ -592,13 +626,15 @@ mod tests {
     #[tokio::test]
     async fn preflight_releases_on_failure_but_holds_reservation_on_success() {
         let state = AppState::default();
-        let operation = OperationGuard::reserve_model_download(&state, "base".into()).unwrap();
+        let operation =
+            OperationGuard::reserve_model_download(&state, "base".into(), None).unwrap();
         let error = run_preflight(operation, state.model_cancelled.clone(), || {
             Err("unsupported".into())
         })
         .await;
         assert_eq!(error.err().unwrap(), "unsupported");
-        let operation = OperationGuard::reserve_runtime_install(&state, "cuda".into()).unwrap();
+        let operation =
+            OperationGuard::reserve_runtime_install(&state, "cuda".into(), None).unwrap();
         let guard = run_preflight(operation, state.runtime_cancelled.clone(), || Ok(()))
             .await
             .unwrap();
@@ -610,8 +646,9 @@ mod tests {
     #[tokio::test]
     async fn cancelled_before_worker_start_never_runs_preflight() {
         let state = AppState::default();
-        let operation = OperationGuard::reserve_model_download(&state, "base".into()).unwrap();
-        OperationGuard::request_cancel(&state).unwrap();
+        let operation =
+            OperationGuard::reserve_model_download(&state, "base".into(), None).unwrap();
+        OperationGuard::request_cancel(&state, None).unwrap();
         let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = called.clone();
         assert!(
@@ -629,7 +666,8 @@ mod tests {
     #[tokio::test]
     async fn dropped_ipc_future_does_not_release_a_running_preflight() {
         let state = AppState::default();
-        let operation = OperationGuard::reserve_runtime_install(&state, "cuda".into()).unwrap();
+        let operation =
+            OperationGuard::reserve_runtime_install(&state, "cuda".into(), None).unwrap();
         let (entered, waiting) = tokio::sync::oneshot::channel();
         let (release, resume) = std::sync::mpsc::channel();
         let worker = tokio::spawn(run_preflight(

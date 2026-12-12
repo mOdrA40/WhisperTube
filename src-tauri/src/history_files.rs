@@ -56,7 +56,7 @@ fn job_directory(conn: &Connection, root: &Path, id: i64) -> Result<Option<PathB
 pub(crate) fn metadata_only_result(
     conn: &Connection,
     id: i64,
-    job: &Path,
+    job: Option<&Path>,
 ) -> Result<TranscriptResult, String> {
     let mut result = conn
         .query_row(
@@ -65,6 +65,7 @@ pub(crate) fn metadata_only_result(
             |row| {
                 Ok(TranscriptResult {
                     audio_recovered: false,
+                    audio_cleanup_pending: false,
                     history_id: id,
                     title: row.get(0)?,
                     channel: row.get(1)?,
@@ -84,12 +85,14 @@ pub(crate) fn metadata_only_result(
             },
         )
         .map_err(|e| format!("Gagal membaca metadata history: {e}"))?;
-    let audio = job.join("audio.wav");
-    if history::audio_retention(conn, id)? != Some(false)
-        && !is_deleted(conn, id, "audio")?
-        && crate::paths::is_regular_file(&audio)
-    {
-        result.audio_path = Some(audio.to_string_lossy().into_owned());
+    if let Some(job) = job {
+        let audio = job.join("audio.wav");
+        let retain_audio = history::audio_retention(conn, id)?;
+        let has_audio = crate::paths::is_regular_file(&audio);
+        result.audio_cleanup_pending = retain_audio == Some(false) && has_audio;
+        if retain_audio != Some(false) && !is_deleted(conn, id, "audio")? && has_audio {
+            result.audio_path = Some(audio.to_string_lossy().into_owned());
+        }
     }
     Ok(result)
 }
@@ -255,8 +258,9 @@ fn list_in(conn: &Connection, root: &Path, id: i64) -> Result<Vec<HistoryFileInf
     let job = job_directory(conn, root, id)?.ok_or("Folder file history tidak tersedia.")?;
     [HistoryFileKind::Audio, HistoryFileKind::Txt, HistoryFileKind::Srt, HistoryFileKind::Vtt].into_iter().map(|kind| {
         let path = job.join(file_name(kind));
-        let deleted = is_deleted(conn, id, file_scope(kind))?
-            || (matches!(kind, HistoryFileKind::Audio) && history::audio_retention(conn, id)? == Some(false));
+        let unretained_audio = matches!(kind, HistoryFileKind::Audio)
+            && history::audio_retention(conn, id)? == Some(false);
+        let deleted = is_deleted(conn, id, file_scope(kind))? || unretained_audio;
         let pending: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM history_file_deletions WHERE history_id=?1 AND kind=?2 AND pending=1)", params![id, file_scope(kind)], |r| r.get(0))
             .map_err(|e| format!("Gagal membaca status cleanup: {e}"))?;
         let bytes = match fs::symlink_metadata(&path) {
@@ -265,7 +269,7 @@ fn list_in(conn: &Connection, root: &Path, id: i64) -> Result<Vec<HistoryFileInf
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("Gagal membaca file history: {e}")),
         };
-        Ok(HistoryFileInfo { kind, path: path.to_string_lossy().into_owned(), bytes, available: bytes.is_some() && !deleted, pending_deletion: pending })
+        Ok(HistoryFileInfo { kind, path: path.to_string_lossy().into_owned(), bytes, available: bytes.is_some() && !deleted, pending_deletion: pending || (unretained_audio && bytes.is_some()) })
     }).collect()
 }
 pub fn list(app: &AppHandle, id: i64) -> Result<Vec<HistoryFileInfo>, String> {
@@ -359,7 +363,7 @@ mod tests {
         assert!(!fixture.job.join("result.json").exists());
         fs::remove_dir(&audio).unwrap();
         fs::write(&audio, b"unretained WAV").unwrap();
-        assert!(metadata_only_result(&conn, 1, &fixture.job)
+        assert!(metadata_only_result(&conn, 1, Some(&fixture.job))
             .unwrap()
             .audio_path
             .is_none());
@@ -617,7 +621,7 @@ mod tests {
             b"original audio.wav"
         );
         history::cleanup_job_storage_in(&conn, &fixture.root).unwrap();
-        let result = metadata_only_result(&conn, 1, &fixture.job).unwrap();
+        let result = metadata_only_result(&conn, 1, Some(&fixture.job)).unwrap();
         assert!(!result.transcript_available);
         assert!(result.text.is_empty() && result.segments.is_empty());
         assert!(result.audio_path.is_some());

@@ -1,7 +1,30 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { I18nProvider } from "../../i18n";
 import { ProgressCard } from "./ProgressCard";
+
+it("updates the elapsed label once a second and freezes it when the job settles", () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  try {
+    const progress = { stage: "transcribing" as const, messageCode: "", message: "Processing", percent: 40,
+      backend: "cpu", downloadedBytes: null, totalBytes: null, networkBytesPerSecond: null, cpuUsagePercent: null, gpuUsagePercent: null };
+    const view = (startedAt: number | null, elapsedMs: number) => (
+      <I18nProvider><ProgressCard progress={progress} selectedModel={undefined} backend="cpu"
+        networkSpeedBytesPerSecond={null} transcriptionElapsedMs={elapsedMs} transcriptionStartedAt={startedAt} onCancel={vi.fn()} /></I18nProvider>
+    );
+    const { rerender } = render(view(0, 0));
+    act(() => vi.advanceTimersByTime(999));
+    expect(screen.getByText("00:00")).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.getByText("00:01")).toBeTruthy();
+    rerender(view(null, 1000));
+    act(() => vi.advanceTimersByTime(4000));
+    expect(screen.getByText("00:01")).toBeTruthy();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("distinguishes the selected GPU from a backend actually reported by the runtime", () => {
   const progress = { stage: "transcribing" as const, messageCode: "", message: "Processing", percent: 42, backend: null as string | null,

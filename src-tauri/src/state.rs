@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -28,6 +28,13 @@ pub enum OperationState {
 pub struct OperationGuard {
     state: Arc<Mutex<OperationState>>,
     operation: OperationState,
+    cancellation_ids: Arc<Mutex<CancellationIds>>,
+}
+
+#[derive(Default)]
+struct CancellationIds {
+    active: Option<String>,
+    before_start: VecDeque<String>,
 }
 
 impl OperationGuard {
@@ -35,6 +42,7 @@ impl OperationGuard {
         state: &AppState,
         operation: OperationState,
         cancellation: Option<&AtomicBool>,
+        id: Option<&str>,
     ) -> Result<Self, String> {
         let mut active = state
             .operation
@@ -43,6 +51,17 @@ impl OperationGuard {
         if *active != OperationState::Idle {
             return Err(operation_conflict_message(&active));
         }
+        let mut ids = state
+            .cancellation_ids
+            .lock()
+            .map_err(|_| "State pembatalan terkunci")?;
+        if let Some(index) =
+            id.and_then(|id| ids.before_start.iter().position(|pending| pending == id))
+        {
+            ids.before_start.remove(index);
+            return Err("Job dibatalkan.".into());
+        }
+        ids.active = id.map(str::to_owned);
         *active = operation.clone();
         if let Some(cancellation) = cancellation {
             cancellation.store(false, Ordering::SeqCst);
@@ -50,51 +69,63 @@ impl OperationGuard {
         Ok(Self {
             state: Arc::clone(&state.operation),
             operation,
+            cancellation_ids: Arc::clone(&state.cancellation_ids),
         })
     }
 
-    pub fn reserve_model_download(state: &AppState, model_id: String) -> Result<Self, String> {
+    pub fn reserve_model_download(
+        state: &AppState,
+        model_id: String,
+        id: Option<&str>,
+    ) -> Result<Self, String> {
         Self::reserve(
             state,
             OperationState::ModelDownloading(model_id),
             Some(&state.model_cancelled),
+            id,
         )
     }
 
-    pub fn reserve_runtime_install(state: &AppState, operation: String) -> Result<Self, String> {
+    pub fn reserve_runtime_install(
+        state: &AppState,
+        operation: String,
+        id: Option<&str>,
+    ) -> Result<Self, String> {
         Self::reserve(
             state,
             OperationState::RuntimeInstalling(operation),
             Some(&state.runtime_cancelled),
+            id,
         )
     }
 
     pub fn reserve_model_delete(state: &AppState, model_id: String) -> Result<Self, String> {
-        Self::reserve(state, OperationState::ModelDeleting(model_id), None)
+        Self::reserve(state, OperationState::ModelDeleting(model_id), None, None)
     }
 
-    pub fn reserve_inspecting(state: &AppState) -> Result<Self, String> {
+    pub fn reserve_inspecting(state: &AppState, id: Option<&str>) -> Result<Self, String> {
         Self::reserve(
             state,
             OperationState::Inspecting,
             Some(&state.inspect_cancelled),
+            id,
         )
     }
 
     pub fn reserve_history_read(state: &AppState) -> Result<Self, String> {
-        Self::reserve(state, OperationState::HistoryReading, None)
+        Self::reserve(state, OperationState::HistoryReading, None, None)
     }
 
     pub fn reserve_history_delete(state: &AppState) -> Result<Self, String> {
-        Self::reserve(state, OperationState::HistoryDeleting, None)
+        Self::reserve(state, OperationState::HistoryDeleting, None, None)
     }
 
     pub fn reserve_history_export(state: &AppState) -> Result<Self, String> {
-        Self::reserve(state, OperationState::HistoryExporting, None)
+        Self::reserve(state, OperationState::HistoryExporting, None, None)
     }
 
     pub fn reserve_history_reveal(state: &AppState) -> Result<Self, String> {
-        Self::reserve(state, OperationState::HistoryRevealing, None)
+        Self::reserve(state, OperationState::HistoryRevealing, None, None)
     }
 
     pub fn reserve_app_update(state: &AppState) -> Result<Self, String> {
@@ -102,6 +133,7 @@ impl OperationGuard {
             state,
             OperationState::AppUpdateDownloading,
             Some(&state.app_update_cancelled),
+            None,
         )
     }
 
@@ -130,15 +162,31 @@ impl OperationGuard {
     }
 
     pub fn reserve_data_reset(state: &AppState) -> Result<Self, String> {
-        Self::reserve(state, OperationState::ResettingData, None)
+        Self::reserve(state, OperationState::ResettingData, None, None)
             .map_err(|error| format!("operation_conflict:{error}"))
     }
 
-    pub fn request_cancel(state: &AppState) -> Result<(), String> {
+    pub fn request_cancel(state: &AppState, id: Option<&str>) -> Result<(), String> {
         let active = state
             .operation
             .lock()
             .map_err(|_| "State operasi terkunci")?;
+        if let Some(id) = id {
+            let mut ids = state
+                .cancellation_ids
+                .lock()
+                .map_err(|_| "State pembatalan terkunci")?;
+            if ids.active.as_deref() != Some(id) {
+                if !ids.before_start.iter().any(|pending| pending == id) {
+                    // Retain only a bounded number of delayed UI requests.
+                    if ids.before_start.len() == 32 {
+                        ids.before_start.pop_front();
+                    }
+                    ids.before_start.push_back(id.to_owned());
+                }
+                return Ok(());
+            }
+        }
         let should_cancel = match &*active {
             OperationState::Finalizing => {
                 return Err(
@@ -190,6 +238,9 @@ impl Drop for OperationGuard {
     fn drop(&mut self) {
         if let Ok(mut active) = self.state.lock() {
             if *active == self.operation {
+                if let Ok(mut ids) = self.cancellation_ids.lock() {
+                    ids.active = None;
+                }
                 *active = OperationState::Idle;
             }
         }
@@ -244,11 +295,12 @@ pub struct JobGuard {
 }
 
 impl JobGuard {
-    pub fn reserve(app_state: &AppState) -> Result<Self, String> {
+    pub fn reserve(app_state: &AppState, id: Option<&str>) -> Result<Self, String> {
         let operation = OperationGuard::reserve(
             app_state,
             OperationState::Transcribing,
             Some(&app_state.cancelled),
+            id,
         )?;
         Ok(Self {
             operation,
@@ -286,7 +338,11 @@ impl JobGuard {
 
 #[derive(Default)]
 pub struct AppState {
+    // Only the most recently inspected video's ID and format selector.
+    pub(crate) youtube_audio: Mutex<Option<crate::sources::YouTubeAudio>>,
     pub operation: Arc<Mutex<OperationState>>,
+    cancellation_ids: Arc<Mutex<CancellationIds>>,
+    pub(crate) runtime_access: Arc<tokio::sync::RwLock<()>>,
     pub active_pid: Arc<Mutex<Option<u32>>>,
     pub cancelled: Arc<AtomicBool>,
     pub model_cancelled: Arc<AtomicBool>,
@@ -301,6 +357,18 @@ mod tests {
     use super::{AppState, JobGuard, OperationGuard, OperationState};
     use std::sync::{mpsc, Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn cancel_before_reservation_only_applies_to_the_matching_operation() {
+        let state = AppState::default();
+        OperationGuard::request_cancel(&state, Some("next")).unwrap();
+        let unrelated = JobGuard::reserve(&state, Some("other")).unwrap();
+        assert!(unrelated.mark_running().is_ok());
+        drop(unrelated);
+        assert!(JobGuard::reserve(&state, Some("next")).is_err());
+        assert_eq!(*state.operation.lock().unwrap(), OperationState::Idle);
+        assert!(JobGuard::reserve(&state, Some("new")).is_ok());
+    }
 
     #[test]
     fn cancelling_update_download_and_starting_install_are_exclusive() {
@@ -331,19 +399,19 @@ mod tests {
     #[test]
     fn reserves_only_one_transcription_job() {
         let state = AppState::default();
-        let first = JobGuard::reserve(&state).expect("first reservation should succeed");
-        assert!(JobGuard::reserve(&state).is_err());
+        let first = JobGuard::reserve(&state, None).expect("first reservation should succeed");
+        assert!(JobGuard::reserve(&state, None).is_err());
         drop(first);
         assert_eq!(*state.operation.lock().unwrap(), OperationState::Idle);
-        let second = JobGuard::reserve(&state).expect("reservation should be released");
+        let second = JobGuard::reserve(&state, None).expect("reservation should be released");
         drop(second);
     }
 
     #[test]
     fn cancellation_during_start_cannot_become_running() {
         let state = AppState::default();
-        let guard = JobGuard::reserve(&state).unwrap();
-        OperationGuard::request_cancel(&state).unwrap();
+        let guard = JobGuard::reserve(&state, None).unwrap();
+        OperationGuard::request_cancel(&state, None).unwrap();
         assert!(guard.mark_running().is_err());
         assert!(state.cancelled.load(std::sync::atomic::Ordering::SeqCst));
         drop(guard);
@@ -353,8 +421,8 @@ mod tests {
     #[test]
     fn cancellation_before_finalization_prevents_persistence() {
         let state = AppState::default();
-        let mut guard = JobGuard::reserve(&state).unwrap();
-        OperationGuard::request_cancel(&state).unwrap();
+        let mut guard = JobGuard::reserve(&state, None).unwrap();
+        OperationGuard::request_cancel(&state, None).unwrap();
         assert_eq!(guard.begin_finalization(), Err("Job dibatalkan.".into()));
         assert_eq!(
             *state.operation.lock().unwrap(),
@@ -367,28 +435,28 @@ mod tests {
     #[test]
     fn finalization_rejects_cancel_and_keeps_exclusive_reservation() {
         let state = AppState::default();
-        let mut guard = JobGuard::reserve(&state).unwrap();
+        let mut guard = JobGuard::reserve(&state, None).unwrap();
         guard.begin_finalization().unwrap();
         assert_eq!(*state.operation.lock().unwrap(), OperationState::Finalizing);
-        assert!(OperationGuard::request_cancel(&state)
+        assert!(OperationGuard::request_cancel(&state, None)
             .unwrap_err()
             .starts_with("job_finalizing:"));
         assert!(!state.cancelled.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(JobGuard::reserve(&state).is_err());
-        assert!(OperationGuard::reserve_model_download(&state, "base".into()).is_err());
+        assert!(JobGuard::reserve(&state, None).is_err());
+        assert!(OperationGuard::reserve_model_download(&state, "base".into(), None).is_err());
         assert!(OperationGuard::reserve_history_read(&state).is_err());
         assert!(OperationGuard::reserve_data_reset(&state).is_err());
         assert!(OperationGuard::reserve_app_update(&state).is_err());
         drop(guard);
         assert_eq!(*state.operation.lock().unwrap(), OperationState::Idle);
-        assert!(JobGuard::reserve(&state).is_ok());
+        assert!(JobGuard::reserve(&state, None).is_ok());
     }
 
     #[test]
     fn concurrent_cancel_and_finalization_have_exactly_one_winner() {
         let state = Arc::new(AppState::default());
         let barrier = Arc::new(Barrier::new(2));
-        let mut guard = JobGuard::reserve(&state).unwrap();
+        let mut guard = JobGuard::reserve(&state, None).unwrap();
         let worker_barrier = barrier.clone();
         let worker = thread::spawn(move || {
             worker_barrier.wait();
@@ -396,7 +464,7 @@ mod tests {
             (guard, result)
         });
         barrier.wait();
-        let cancelled = OperationGuard::request_cancel(&state);
+        let cancelled = OperationGuard::request_cancel(&state, None);
         // Retain the guard until both results are observed so Idle cannot
         // accept a no-op cancellation after the worker has finished.
         let (guard, finalized) = worker.join().unwrap();
@@ -412,13 +480,13 @@ mod tests {
     #[test]
     fn panic_during_finalization_releases_reservation() {
         let state = AppState::default();
-        let result = std::panic::catch_unwind(|| {
-            let mut guard = JobGuard::reserve(&state).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = JobGuard::reserve(&state, None).unwrap();
             guard.begin_finalization().unwrap();
             panic!("simulated persistence panic");
-        });
+        }));
         assert!(result.is_err());
-        assert!(JobGuard::reserve(&state).is_ok());
+        assert!(JobGuard::reserve(&state, None).is_ok());
     }
 
     #[test]
@@ -433,7 +501,7 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             let sender = sender.clone();
             handles.push(thread::spawn(move || {
-                let guard = JobGuard::reserve(&state).ok();
+                let guard = JobGuard::reserve(&state, None).ok();
                 sender.send(guard.is_some()).unwrap();
                 barrier.wait();
                 drop(guard);
@@ -452,8 +520,8 @@ mod tests {
     #[test]
     fn all_operations_share_one_reservation() {
         let state = AppState::default();
-        let _transcription = JobGuard::reserve(&state).unwrap();
-        assert!(OperationGuard::reserve_model_download(&state, "base".into()).is_err());
+        let _transcription = JobGuard::reserve(&state, None).unwrap();
+        assert!(OperationGuard::reserve_model_download(&state, "base".into(), None).is_err());
         assert_eq!(
             *state.operation.lock().unwrap(),
             OperationState::Transcribing
@@ -467,12 +535,12 @@ mod tests {
         state
             .model_cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let guard = OperationGuard::reserve_model_download(&state, "base".into()).unwrap();
+        let guard = OperationGuard::reserve_model_download(&state, "base".into(), None).unwrap();
         assert!(!state
             .model_cancelled
             .load(std::sync::atomic::Ordering::SeqCst));
 
-        OperationGuard::request_cancel(&state).unwrap();
+        OperationGuard::request_cancel(&state, None).unwrap();
         assert!(state
             .model_cancelled
             .load(std::sync::atomic::Ordering::SeqCst));
@@ -482,54 +550,55 @@ mod tests {
     #[test]
     fn every_operation_rejects_all_competing_reservations() {
         let state = AppState::default();
-        let model = OperationGuard::reserve_model_download(&state, "base".into()).unwrap();
-        assert!(JobGuard::reserve(&state).is_err());
-        assert!(OperationGuard::reserve_runtime_install(&state, "cuda".into()).is_err());
+        let model = OperationGuard::reserve_model_download(&state, "base".into(), None).unwrap();
+        assert!(JobGuard::reserve(&state, None).is_err());
+        assert!(OperationGuard::reserve_runtime_install(&state, "cuda".into(), None).is_err());
         assert!(OperationGuard::reserve_model_delete(&state, "base".into()).is_err());
-        assert!(OperationGuard::reserve_inspecting(&state).is_err());
+        assert!(OperationGuard::reserve_inspecting(&state, None).is_err());
         assert!(OperationGuard::reserve_app_update(&state).is_err());
         assert!(OperationGuard::reserve_data_reset(&state).is_err());
         drop(model);
 
-        let runtime = OperationGuard::reserve_runtime_install(&state, "vulkan".into()).unwrap();
-        assert!(JobGuard::reserve(&state).is_err());
-        assert!(OperationGuard::reserve_model_download(&state, "base".into()).is_err());
+        let runtime =
+            OperationGuard::reserve_runtime_install(&state, "vulkan".into(), None).unwrap();
+        assert!(JobGuard::reserve(&state, None).is_err());
+        assert!(OperationGuard::reserve_model_download(&state, "base".into(), None).is_err());
         assert!(OperationGuard::reserve_model_delete(&state, "base".into()).is_err());
-        assert!(OperationGuard::reserve_inspecting(&state).is_err());
+        assert!(OperationGuard::reserve_inspecting(&state, None).is_err());
         assert!(OperationGuard::reserve_app_update(&state).is_err());
         assert!(OperationGuard::reserve_data_reset(&state).is_err());
         drop(runtime);
 
         let model_delete = OperationGuard::reserve_model_delete(&state, "base".into()).unwrap();
-        assert!(JobGuard::reserve(&state).is_err());
-        assert!(OperationGuard::reserve_model_download(&state, "base".into()).is_err());
-        assert!(OperationGuard::reserve_runtime_install(&state, "cuda".into()).is_err());
-        assert!(OperationGuard::reserve_inspecting(&state).is_err());
+        assert!(JobGuard::reserve(&state, None).is_err());
+        assert!(OperationGuard::reserve_model_download(&state, "base".into(), None).is_err());
+        assert!(OperationGuard::reserve_runtime_install(&state, "cuda".into(), None).is_err());
+        assert!(OperationGuard::reserve_inspecting(&state, None).is_err());
         assert!(OperationGuard::reserve_app_update(&state).is_err());
         assert!(OperationGuard::reserve_data_reset(&state).is_err());
         drop(model_delete);
 
         let update = OperationGuard::reserve_app_update(&state).unwrap();
-        assert!(JobGuard::reserve(&state).is_err());
-        assert!(OperationGuard::reserve_model_download(&state, "base".into()).is_err());
-        assert!(OperationGuard::reserve_runtime_install(&state, "cuda".into()).is_err());
+        assert!(JobGuard::reserve(&state, None).is_err());
+        assert!(OperationGuard::reserve_model_download(&state, "base".into(), None).is_err());
+        assert!(OperationGuard::reserve_runtime_install(&state, "cuda".into(), None).is_err());
         assert!(OperationGuard::reserve_model_delete(&state, "base".into()).is_err());
-        assert!(OperationGuard::reserve_inspecting(&state).is_err());
+        assert!(OperationGuard::reserve_inspecting(&state, None).is_err());
         assert!(OperationGuard::reserve_data_reset(&state).is_err());
         drop(update);
 
-        let inspect = OperationGuard::reserve_inspecting(&state).unwrap();
-        assert!(JobGuard::reserve(&state).is_err());
-        assert!(OperationGuard::reserve_model_download(&state, "base".into()).is_err());
-        assert!(OperationGuard::reserve_runtime_install(&state, "cuda".into()).is_err());
+        let inspect = OperationGuard::reserve_inspecting(&state, None).unwrap();
+        assert!(JobGuard::reserve(&state, None).is_err());
+        assert!(OperationGuard::reserve_model_download(&state, "base".into(), None).is_err());
+        assert!(OperationGuard::reserve_runtime_install(&state, "cuda".into(), None).is_err());
         assert!(OperationGuard::reserve_model_delete(&state, "base".into()).is_err());
         assert!(OperationGuard::reserve_app_update(&state).is_err());
         assert!(OperationGuard::reserve_data_reset(&state).is_err());
         drop(inspect);
 
         let reset = OperationGuard::reserve_data_reset(&state).unwrap();
-        assert!(JobGuard::reserve(&state).is_err());
-        assert!(OperationGuard::reserve_model_download(&state, "base".into()).is_err());
+        assert!(JobGuard::reserve(&state, None).is_err());
+        assert!(OperationGuard::reserve_model_download(&state, "base".into(), None).is_err());
         assert!(OperationGuard::reserve_history_read(&state).is_err());
         assert!(OperationGuard::reserve_history_delete(&state).is_err());
         assert!(OperationGuard::reserve_history_export(&state).is_err());

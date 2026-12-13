@@ -120,6 +120,7 @@ if ! echo "$YT_DLP_SHA256  $STAGED_SET/yt-dlp" | shasum -a 256 --check --status;
   exit 1
 fi
 chmod +x "$STAGED_SET/yt-dlp"
+node "$ROOT/scripts/runtime-integrity.mjs" stage-quickjs "$STAGED_SET" "$WORK"
 node "$ROOT/scripts/runtime-integrity.mjs" record-ffmpeg "$STAGED_SET"
 
 WHISPER_VERSION="v1.9.5"

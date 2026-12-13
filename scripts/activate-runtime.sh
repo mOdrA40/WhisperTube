@@ -41,8 +41,10 @@ validate_runtime_inventory() {
   for entry in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
     [[ -e "$entry" || -L "$entry" ]] || continue
     case "${entry##*/}" in
-      .gitkeep|yt-dlp|ffmpeg|.ffmpeg-pin)
+      .gitkeep|yt-dlp|ffmpeg|.ffmpeg-pin|qjs)
         if [[ -f "$entry" && ! -L "$entry" ]]; then continue; fi ;;
+      .quickjs-pin)
+        if [[ "$extra_backend" == metal && -f "$entry" && ! -L "$entry" ]]; then continue; fi ;;
       cpu|"$extra_backend")
         if [[ -d "$entry" && ! -L "$entry" ]]; then continue; fi ;;
       *) echo "Runtime memiliki entri di luar daftar setup: $entry" >&2; return 1 ;;

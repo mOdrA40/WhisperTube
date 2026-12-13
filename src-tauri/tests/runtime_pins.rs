@@ -79,7 +79,7 @@ fn unix_ffmpeg_build_receipt_requires_the_platform_profile_and_matching_binary()
     let digest = format!("{:x}", Sha256::digest(bytes));
     std::fs::write(&executable, bytes).unwrap();
     let verify =
-        |profile| build_support::verify_ffmpeg_receipt(&executable, &receipt, "9.0.2", profile);
+        |profile| build_support::verify_runtime_receipt(&executable, &receipt, "9.0.2", profile);
     std::fs::write(&receipt, format!("9.0.1 {digest} https")).unwrap();
     assert!(verify("https").is_err());
     std::fs::write(&receipt, format!("9.0.2 {digest}")).unwrap();

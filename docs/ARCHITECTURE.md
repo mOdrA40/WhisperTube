@@ -348,12 +348,12 @@ fresh download/conversion/inference for that job on the next retry.
 
 ## Runtime layout and verification
 
-YouTube inspection and fresh downloads require Node.js 22+ or Deno 2.3+.
-The installer supplies yt-dlp EJS scripts, but the JavaScript runtime is an
-explicit external prerequisite. The backend probes the runtime version and
-returns a dedicated source error for a direct YouTube URL when it is
-unavailable. Other supported sites can use the runtime for YouTube embeds.
-Inference from a reusable WAV does not require a JavaScript runtime.
+YouTube inspection and fresh downloads use yt-dlp EJS scripts and the bundled
+QuickJS-NG executable. The backend passes its absolute path to yt-dlp for
+direct links and sites that delegate embedded videos to YouTube. Older source
+checkouts with no bundled QuickJS-NG can still use Node.js 22+ or Deno 2.3+
+after a version probe. Inference from a reusable WAV runs without a JavaScript
+runtime.
 
 Whisper development runtime binaries live under src-tauri/runtime/<platform> so Tauri
 can bundle them as resources. In packaged builds, the bundled runtime is
@@ -389,13 +389,18 @@ the UI instead.
 Windows bootstrap:
 
 - yt-dlp 2026.11.23;
+- QuickJS-NG v0.18.0 from the pinned upstream x64 executable;
 - FFmpeg 9.0.2 from the pinned Gyan.dev essentials archive;
 - whisper.cpp v1.9.5 CPU binaries from the upstream b5454 release;
 - optional CUDA runtime installed on demand.
 
-The three bootstrap pins must match `src-tauri/runtime-pins.json` (enforced by
-the runtime-integrity tests). The Tauri pre-build/pre-bundle hooks and non-debug
-Cargo build script verify the downloader bytes against this catalog without
+Linux also uses a pinned upstream QuickJS-NG executable. The macOS setup builds
+QuickJS-NG from pinned source with a deployment target for each architecture
+and records the source revision, executable digest, and target in a receipt.
+
+The bootstrap pins must match `src-tauri/runtime-pins.json` (enforced by the
+runtime-integrity tests). The Tauri pre-build/pre-bundle hooks and non-debug
+Cargo build script verify the media binaries against this catalog without
 executing them. A stale local runtime fails packaging with a setup instruction;
 an engine manifest version cannot replace verification of the separate media
 downloader. This update removes the affected retired emSign G3 trust anchor

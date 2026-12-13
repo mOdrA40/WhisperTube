@@ -1035,13 +1035,25 @@ fn configure_node_version_probe(command: &mut Command) {
     command.args(["-e", NODE_VERSION_CHECK]);
 }
 
-/// EJS scripts ship in yt-dlp, but YouTube still needs a supported JS runtime.
+fn bundled_js_runtime_args(yt_dlp: &Path) -> Option<Vec<OsString>> {
+    let program = yt_dlp.with_file_name(crate::paths::exe_name("qjs"));
+    (program.is_absolute() && is_regular_file(&program))
+        .then(|| selected_js_runtime("quickjs", &program))
+}
+
+/// QuickJS-NG and yt-dlp's EJS scripts ship together in application bundles.
 /// Other platforms do not require a runtime up front, but can delegate to YouTube.
 pub fn source_js_runtime_args(
     url: &str,
+    yt_dlp: &Path,
     active_pid: &Mutex<Option<u32>>,
     cancelled: &AtomicBool,
 ) -> Result<Vec<OsString>, String> {
+    crate::io_cancel::check(cancelled)?;
+    if let Some(args) = bundled_js_runtime_args(yt_dlp) {
+        return Ok(args);
+    }
+    // Source checkouts prepared before QuickJS-NG can still use an external runtime.
     select_source_js_runtime_args(url, js_runtime_args(active_pid, cancelled)?, || {
         let Some(program) = javascript_program("deno") else {
             return Ok(None);
@@ -1071,7 +1083,7 @@ fn select_source_js_runtime_args(
         return Ok(selected_js_runtime("deno", &program));
     }
     if is_youtube_source(url) {
-        return Err(format!("{SOURCE_JS_RUNTIME_ERROR_PREFIX}YouTube memerlukan Node.js 22+ atau Deno 2.3+ pada PATH. Runtime JavaScript tidak dibundel; pasang runtime lalu mulai ulang WhisperTube."));
+        return Err(format!("{SOURCE_JS_RUNTIME_ERROR_PREFIX}QuickJS-NG bawaan tidak tersedia, dan Node.js 22+ atau Deno 2.3+ tidak ditemukan. Pasang ulang WhisperTube atau jalankan setup runtime platform jika menggunakan source."));
     }
     Ok(vec!["--no-js-runtimes".into()])
 }
@@ -1286,7 +1298,7 @@ pub async fn inspect_media(
                 }
             })?;
         let safe_url = resolve_validated_media_url(url, &cookie_jar, &cancelled)?;
-        let runtime_args = source_js_runtime_args(&safe_url, &active_pid, &cancelled)?;
+        let runtime_args = source_js_runtime_args(&safe_url, &yt_dlp, &active_pid, &cancelled)?;
         let output = {
             let mut attempt = 0;
             loop {
@@ -1848,7 +1860,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join(directory);
-        for runtime in ["node", "deno"] {
+        for runtime in ["node", "deno", "quickjs"] {
             let program = root.join(crate::paths::exe_name(runtime));
             assert!(program.to_str().is_none());
             let args = super::selected_js_runtime(runtime, &program);
@@ -1864,6 +1876,29 @@ mod tests {
                 Some(program.as_os_str().as_encoded_bytes())
             );
         }
+    }
+
+    #[test]
+    fn bundled_quickjs_is_used_for_direct_and_embedded_youtube_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let yt_dlp = root.join(crate::paths::exe_name("yt-dlp"));
+        let qjs = root.join(crate::paths::exe_name("qjs"));
+        assert!(super::bundled_js_runtime_args(&yt_dlp).is_none());
+        std::fs::create_dir(&qjs).unwrap();
+        assert!(super::bundled_js_runtime_args(&yt_dlp).is_none());
+        std::fs::remove_dir(&qjs).unwrap();
+        std::fs::write(&qjs, b"bundled executable fixture").unwrap();
+        let active_pid = std::sync::Mutex::new(None);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let expected = super::selected_js_runtime("quickjs", &qjs);
+        for url in ["https://youtu.be/example", "https://www.tumblr.com/example"] {
+            assert_eq!(
+                super::source_js_runtime_args(url, &yt_dlp, &active_pid, &cancelled).unwrap(),
+                expected
+            );
+        }
+        assert!(active_pid.lock().unwrap().is_none());
     }
 
     #[test]

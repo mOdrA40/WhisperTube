@@ -8,6 +8,25 @@
       "macos": {"file": "yt-dlp", "asset": "yt-dlp_macos", "sha256": "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb"}
     }
   },
+  "quickJs": {
+    "version": "v0.18.0",
+    "macosSource": {
+      "revision": "d7215b0ad3fc2c562e8317fd9bca058fd4863804",
+      "sha256": "a49defe70cbcae9226d9fac025af116e87ebae2440dcff1ca3c80b79e1cdef0b"
+    },
+    "platforms": {
+      "windows": {
+        "x86_64": {"file": "qjs.exe", "asset": "qjs-windows-x86_64.exe", "sha256": "ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7"}
+      },
+      "linux": {
+        "x86_64": {"file": "qjs", "asset": "qjs-linux-x86_64", "sha256": "85ded23b9fabe8c1644fc40a8d2bbdd71157affcbd807359c618cc717ee24d7d"}
+      },
+      "macos": {
+        "x86_64": {"file": "qjs", "arch": "x86_64", "deploymentTarget": "10.13"},
+        "aarch64": {"file": "qjs", "arch": "arm64", "deploymentTarget": "11.0"}
+      }
+    }
+  },
   "whisper": {
     "unixSourceRevision": "d1be6fde11ac6e0407606b4e42fe72d34add8037",
     "windowsAssetTag": "b5454",

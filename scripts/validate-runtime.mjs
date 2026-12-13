@@ -1,9 +1,10 @@
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { runtimePins, verifyPinnedFfmpeg, verifyPinnedYtDlp, verifyWhisperRuntime } from "./runtime-integrity.mjs";
+import { quickJsPin, runtimePins, verifyPinnedFfmpeg, verifyPinnedQuickJs, verifyPinnedYtDlp, verifyWhisperRuntime } from "./runtime-integrity.mjs";
 
 const platform = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux";
 const root = join(process.cwd(), "src-tauri", "runtime", platform);
+const quickJs = quickJsPin(platform);
 
 function filesUnder(directory, root = directory) {
   if (!lstatSafe(directory)?.isDirectory()) return [];
@@ -56,11 +57,11 @@ function realpathSafe(path) {
 
 function allowed(relativePath) {
   const value = relativePath.split(sep).join("/");
-  if (value === ".gitkeep") return true;
+  if (value === ".gitkeep" || value === quickJs.file) return true;
   if (process.platform === "win32" && (value === "ffmpeg.exe" || value === "yt-dlp.exe")) return true;
   if (process.platform !== "win32" && (value === "ffmpeg" || value === "yt-dlp" || value === ".ffmpeg-pin")) return true;
   if (process.platform !== "win32" && /^cpu\/\.whisper-pin$/.test(value)) return true;
-  if (process.platform === "darwin" && value === "metal/.whisper-pin") return true;
+  if (process.platform === "darwin" && (value === "metal/.whisper-pin" || value === ".quickjs-pin")) return true;
   if (process.platform === "win32") {
     return value === "cpu/.gitkeep"
       || value === "cpu/whisper-cli.exe"
@@ -99,7 +100,7 @@ const requiredFiles = process.platform === "win32"
   : process.platform === "darwin"
     ? ["ffmpeg", "yt-dlp", "cpu/whisper-cli", "metal/whisper-cli"]
     : ["ffmpeg", "yt-dlp", "cpu/whisper-cli"];
-const missingFiles = requiredFiles.filter((path) => !runtimeFiles.includes(path));
+const missingFiles = [...requiredFiles, quickJs.file].filter((path) => !runtimeFiles.includes(path));
 const libraryPatterns = process.platform === "win32"
   ? [/^cpu\/ggml.*\.dll$/i]
   : process.platform === "darwin"
@@ -126,10 +127,11 @@ if (unexpected.length > 0) {
 
 try {
   verifyPinnedYtDlp(root, platform);
+  verifyPinnedQuickJs(root, platform);
   verifyPinnedFfmpeg(root, platform);
   verifyWhisperRuntime(root, platform);
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exit(1);
 }
-console.log(`Runtime ${process.platform} bundle allowlist dan pin yt-dlp/FFmpeg/Whisper OK.`);
+console.log(`Runtime ${process.platform} bundle allowlist dan pin yt-dlp/QuickJS-NG/FFmpeg/Whisper OK.`);

@@ -94,13 +94,14 @@ Check 1440×900, 1280×820, 1024×768, and 760×650, including keyboard navigati
 Fixtures intentionally cannot validate inference, file operations, native
 window controls, or update installation; verify those separately in Tauri.
 
-## Node.js, Rust, or Cargo is not recognized
+## YouTube JavaScript runtime fails
 
-For an installed app, YouTube also needs Node.js 22+ or Deno 2.3+ on PATH;
-neither JavaScript runtime is included in the installer. yt-dlp's EJS scripts
-are included. Install a supported runtime and restart WhisperTube so it inherits
-the updated PATH. Other supported sources remain available without it. The
-YouTube preflight checks the runtime version before invoking the downloader.
+The installer includes QuickJS-NG and yt-dlp's EJS scripts. If WhisperTube
+repeatedly reports a YouTube JavaScript error, reinstall the app. If running
+from source, rerun the setup script for your platform to refresh the bundled
+runtime.
+
+## Node.js, Rust, or Cargo is not recognized when building from source
 
 Install Node.js 22 or newer and Rust with rustup. Close the current terminal,
 open a new one, and confirm:
@@ -112,8 +113,9 @@ open a new one, and confirm:
 
 ## Runtime is incomplete
 
-The application requires yt-dlp, FFmpeg, and the CPU whisper.cpp engine. On
-Windows, run:
+The application bundle includes yt-dlp, QuickJS-NG, FFmpeg, and the CPU
+whisper.cpp engine. To prepare these tools when running from source on Windows,
+run:
 
     .\scripts\setup-windows.ps1
 

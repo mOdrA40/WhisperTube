@@ -91,7 +91,7 @@ function Assert-RuntimeInventory($Path) {
     }
     foreach ($entry in Get-ChildItem -LiteralPath $Path -Force) {
         $expectedDirectory = $entry.Name -in 'cpu', 'cuda'
-        if (-not $expectedDirectory -and $entry.Name -notin '.gitkeep', 'yt-dlp.exe', 'ffmpeg.exe') {
+        if (-not $expectedDirectory -and $entry.Name -notin '.gitkeep', 'yt-dlp.exe', 'ffmpeg.exe', 'qjs.exe') {
             throw "Runtime memiliki entri di luar daftar setup: $($entry.FullName)"
         }
         if ($entry.PSIsContainer -ne $expectedDirectory -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -214,6 +214,10 @@ try {
     Download-File "https://github.com/yt-dlp/yt-dlp/releases/download/$YtDlpVersion/yt-dlp.exe" $StagedYtDlp
     Assert-Sha256 $StagedYtDlp $YtDlpSha256 "yt-dlp"
     Assert-Process $StagedYtDlp @("--version") "yt-dlp"
+
+    Write-Step "Downloading and verifying QuickJS-NG"
+    & node (Join-Path $PSScriptRoot 'runtime-integrity.mjs') stage-quickjs $Staging
+    if ($LASTEXITCODE -ne 0) { throw 'QuickJS-NG gagal disiapkan.' }
 
     Write-Step "Downloading and verifying FFmpeg $FfmpegVersion"
     $FfmpegZip = Join-Path $Temp "ffmpeg.zip"

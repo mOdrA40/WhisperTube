@@ -116,6 +116,7 @@ if ! echo "$YT_DLP_SHA256  $STAGED_SET/yt-dlp" | sha256sum --check --status; the
   exit 1
 fi
 chmod +x "$STAGED_SET/yt-dlp"
+node "$ROOT/scripts/runtime-integrity.mjs" stage-quickjs "$STAGED_SET"
 
 WHISPER_VERSION="v1.9.5"
 WHISPER_COMMIT="d1be6fde11ac6e0407606b4e42fe72d34add8037"

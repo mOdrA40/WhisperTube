@@ -1060,15 +1060,14 @@ describe("useWhisperTube", () => {
     expect(result.current.error).toContain("runtime terkunci");
   });
 
-  it("explains the JS prerequisite if the runtime disappears after inspection", async () => {
+  it("explains how to recover from a YouTube runtime failure after inspection", async () => {
     const { result } = renderHook(() => useWhisperTube(), { wrapper });
     await waitFor(() => expect(result.current.system).toEqual(system));
     act(() => result.current.setUrl(metadata.webpageUrl));
     await act(async () => result.current.inspectVideo());
     services.startTranscription.mockRejectedValueOnce({ code: "media_source_js_runtime", detail: "native detail" });
     await act(async () => result.current.startTranscription());
-    expect(result.current.error).toContain("Node.js 22+");
-    expect(result.current.error).toContain("Deno 2.3+");
+    expect(result.current.error).toContain("reinstall WhisperTube");
     expect(result.current.error).not.toContain("native detail");
   });
 

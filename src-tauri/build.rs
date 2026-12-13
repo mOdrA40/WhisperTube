@@ -31,6 +31,34 @@ fn verify_runtime_pins() {
         "Pinned yt-dlp checksum failed for {}. Rerun the platform setup before building.",
         path.display()
     );
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let quick_js = &pins["quickJs"]["platforms"][platform][&arch];
+    let filename = quick_js["file"]
+        .as_str()
+        .unwrap_or_else(|| panic!("No pinned QuickJS-NG executable for {platform}/{arch}"));
+    let path = root.join(filename);
+    println!("cargo:rerun-if-changed={}", path.display());
+    let result = if platform == "macos" {
+        let receipt = root.join(".quickjs-pin");
+        println!("cargo:rerun-if-changed={}", receipt.display());
+        let revision = pins["quickJs"]["macosSource"]["revision"].as_str().unwrap();
+        let arch = quick_js["arch"].as_str().unwrap();
+        let target = quick_js["deploymentTarget"].as_str().unwrap();
+        build_support::verify_runtime_receipt(
+            &path,
+            &receipt,
+            revision,
+            &format!("macos-{arch}-{target}"),
+        )
+    } else {
+        build_support::verify_digest(&path, quick_js["sha256"].as_str().unwrap())
+    };
+    result.unwrap_or_else(|error| {
+        panic!(
+            "Pinned QuickJS-NG verification failed at {}. Rerun the platform setup: {error}",
+            path.display()
+        );
+    });
     let ffmpeg = &pins["ffmpeg"];
     let path = root.join(if platform == "windows" {
         "ffmpeg.exe"
@@ -45,7 +73,7 @@ fn verify_runtime_pins() {
         let receipt = root.join(".ffmpeg-pin");
         println!("cargo:rerun-if-changed={}", receipt.display());
         let profile = ffmpeg["unixReceiptProfiles"][platform].as_str().unwrap();
-        build_support::verify_ffmpeg_receipt(&path, &receipt, version, profile)
+        build_support::verify_runtime_receipt(&path, &receipt, version, profile)
     };
     assert!(
         result.is_ok(),

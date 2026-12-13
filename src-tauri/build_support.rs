@@ -117,7 +117,7 @@ fn open_regular(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-pub fn verify_ffmpeg_receipt(
+pub fn verify_runtime_receipt(
     binary: &Path,
     receipt: &Path,
     version: &str,
@@ -126,7 +126,7 @@ pub fn verify_ffmpeg_receipt(
     let mut raw = String::new();
     open_regular(receipt)?.take(129).read_to_string(&mut raw)?;
     let mut fields = raw.split_whitespace();
-    let invalid = || std::io::Error::other("FFmpeg build pin is invalid");
+    let invalid = || std::io::Error::other("Runtime build pin is invalid");
     if raw.len() > 128 || fields.next() != Some(version) {
         return Err(invalid());
     }

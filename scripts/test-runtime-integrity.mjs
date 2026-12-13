@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { assertRuntimeDigest, runtimePins, verifyPinnedFfmpeg, verifyPinnedYtDlp, verifyWhisperRuntime, writeWhisperReceipt } from "./runtime-integrity.mjs";
+import { assertRuntimeDigest, quickJsPin, runtimePins, verifyPinnedFfmpeg, verifyPinnedQuickJs, verifyPinnedYtDlp, verifyWhisperRuntime, writeWhisperReceipt } from "./runtime-integrity.mjs";
 
 test("runtime digest accepts exact bytes and rejects old, changed, empty and absent files without execution", () => {
   const temporaryRoot = realpathSync(tmpdir());
@@ -40,6 +40,7 @@ test("all setup versions, hashes and asset names match the shared packaging pins
     assert.ok(setup.includes(`"${pin.sha256}"`));
     assert.ok(setup.includes(`/${pin.asset}"`));
     assert.ok(setup.includes(`"${runtimePins.ffmpeg.version}"`));
+    assert.match(setup, /stage-quickjs/);
     assert.match(pin.sha256, /^[a-f0-9]{64}$/);
     if (platform === "windows") {
       assert.ok(setup.includes(`"${runtimePins.whisper.windowsAssetTag}"`));
@@ -65,6 +66,38 @@ test("all setup versions, hashes and asset names match the shared packaging pins
   for (const platform of ["windows", "linux", "macos"]) {
     const overlay = JSON.parse(readFileSync(`src-tauri/tauri.${platform}.conf.json`, "utf8"));
     assert.deepEqual(overlay.bundle.resources, [`runtime/${platform}/**/*`, "../LICENSE", "../THIRD_PARTY_NOTICES.md"]);
+  }
+});
+
+test("QuickJS-NG rejects unapproved binaries and macOS receipts for the wrong target", () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "runtime-quickjs-"));
+  try {
+    assert.equal(quickJsPin("windows", "x64").asset, "qjs-windows-x86_64.exe");
+    assert.equal(quickJsPin("linux", "x64").asset, "qjs-linux-x86_64");
+    assert.equal(quickJsPin("macos", "x64").deploymentTarget, "10.13");
+    assert.equal(quickJsPin("macos", "arm64").deploymentTarget, "11.0");
+    assert.throws(() => quickJsPin("windows", "arm64"), /tidak didukung/);
+
+    const bytes = Buffer.from("QuickJS-NG fixture; never execute");
+    writeFileSync(join(root, "qjs.exe"), bytes);
+    writeFileSync(join(root, "qjs"), bytes);
+    if (process.arch === "x64") {
+      for (const platform of ["windows", "linux"]) {
+        assert.throws(() => verifyPinnedQuickJs(root, platform), /Checksum runtime tidak cocok/);
+      }
+    }
+    const pin = quickJsPin("macos");
+    const receipt = join(root, ".quickjs-pin");
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const revision = runtimePins.quickJs.macosSource.revision;
+    writeFileSync(receipt, `${revision} ${digest} macos-${pin.arch}-26.0\n`);
+    assert.throws(() => verifyPinnedQuickJs(root, "macos"), /Pin build QuickJS-NG tidak cocok/);
+    writeFileSync(receipt, `${revision} ${digest} macos-${pin.arch}-${pin.deploymentTarget}\n`);
+    verifyPinnedQuickJs(root, "macos");
+    writeFileSync(join(root, "qjs"), "modified");
+    assert.throws(() => verifyPinnedQuickJs(root, "macos"), /Checksum runtime tidak cocok/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -167,6 +200,7 @@ test("standalone Tauri bundling rejects an outdated runtime before packaging", (
     const files = platform === "windows" ? ["yt-dlp.exe", "ffmpeg.exe", "cpu/whisper-cli.exe", "cpu/whisper.dll", "cpu/ggml.dll"]
       : platform === "macos" ? ["yt-dlp", "ffmpeg", "cpu/whisper-cli", "cpu/libggml.dylib", "metal/whisper-cli", "metal/libggml.dylib"]
       : ["yt-dlp", "ffmpeg", "cpu/whisper-cli", "cpu/libggml.so"];
+    files.push(platform === "windows" ? "qjs.exe" : "qjs");
     for (const file of files) {
       mkdirSync(dirname(join(runtime, file)), { recursive: true });
       writeFileSync(join(runtime, file), "outdated fixture; never execute");

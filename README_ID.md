@@ -63,7 +63,7 @@ pemakaian bandwidth pemeriksaan; audio diunduh kembali saat transkripsi.
 Media dengan durasi yang tetap tidak dapat diverifikasi ditolak dengan pesan
 khusus. Pembatasan login, wilayah, dan anti-bot tetap dapat memerlukan cookies.
 
-Prasyarat YouTube untuk aplikasi yang sudah diinstal: pasang [Node.js 22+](https://nodejs.org/en/download) atau [Deno 2.3+](https://docs.deno.com/runtime/getting_started/installation/), masukkan ke PATH, lalu mulai ulang WhisperTube. Installer membawa script EJS yt-dlp, tetapi tidak membundel runtime JavaScript. Aplikasi memeriksa prasyarat ini sebelum ekstraksi YouTube dan menampilkan error khusus bila runtime tidak tersedia atau tidak didukung. Platform lain tetap dapat digunakan tanpa prasyarat ini. Mengunduh model Whisper tidak memasang runtime JavaScript.
+Installer menyertakan QuickJS-NG dan skrip EJS yt-dlp. Setelah memasang WhisperTube, pengguna bisa langsung menempel tautan YouTube tanpa memasang Node.js, Deno, atau mengatur PATH. Runtime yang sama menangani video YouTube yang disematkan di platform lain yang didukung.
 
 - Tempel URL video yang didukung dan periksa metadata sebelum download.
 - Video publik dan video yang memerlukan login melalui import `cookies.txt` format Netscape.

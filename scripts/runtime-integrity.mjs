@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -151,11 +151,82 @@ function writeUnixFfmpegReceipt(directory) {
   writeFileSync(join(directory, ".ffmpeg-pin"), `${runtimePins.ffmpeg.version} ${digest} ${profile}\n`, { flag: "wx" });
 }
 
+export function quickJsPin(platform, arch = process.arch) {
+  const target = { x64: "x86_64", arm64: "aarch64" }[arch];
+  const pin = runtimePins.quickJs.platforms[platform]?.[target];
+  if (!pin) throw new Error(`Platform QuickJS-NG tidak didukung: ${platform}/${arch}`);
+  return pin;
+}
+
+function runQuickJsSetup(command, args) {
+  const result = spawnSync(command, args, { stdio: "inherit" });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Setup QuickJS-NG gagal (${command}): ${result.signal ?? result.status}`);
+}
+
+function downloadQuickJs(url, path, digest) {
+  runQuickJsSetup(process.platform === "win32" ? "curl.exe" : "curl", [
+    "--proto", "=https", "--proto-redir", "=https", "--fail", "--location", "--retry", "3",
+    "--connect-timeout", "30", "--max-time", "120", "--output", path, url,
+  ]);
+  assertRuntimeDigest(path, digest);
+}
+
+const QUICKJS_RECEIPT = ".quickjs-pin";
+
+function quickJsBuildProfile(pin) {
+  return `macos-${pin.arch}-${pin.deploymentTarget}`;
+}
+
+function stageQuickJs(directory, work) {
+  const platform = { win32: "windows", darwin: "macos", linux: "linux" }[process.platform];
+  const pin = quickJsPin(platform);
+  directory = realpathSync(directory);
+  const path = join(directory, pin.file);
+  const quickJs = runtimePins.quickJs;
+  if (platform === "macos") {
+    // Upstream v0.18.0 Darwin release executables require macOS 26.
+    work = realpathSync(work);
+    const { revision, sha256 } = quickJs.macosSource;
+    const archive = join(work, "quickjs.tar.gz");
+    downloadQuickJs(`https://codeload.github.com/quickjs-ng/quickjs/tar.gz/${revision}`, archive, sha256);
+    runQuickJsSetup("tar", ["-xf", archive, "-C", work]);
+    const build = join(work, "build-quickjs");
+    runQuickJsSetup("cmake", ["-G", "Unix Makefiles", "-S", join(work, `quickjs-${revision}`), "-B", build,
+      "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF",
+      `-DCMAKE_OSX_ARCHITECTURES=${pin.arch}`, `-DCMAKE_OSX_DEPLOYMENT_TARGET=${pin.deploymentTarget}`]);
+    runQuickJsSetup("cmake", ["--build", build, "--target", "qjs_exe", "--parallel"]);
+    copyFileSync(join(build, "qjs"), path);
+    writeFileSync(join(directory, QUICKJS_RECEIPT), `${revision} ${runtimeDigest(path)} ${quickJsBuildProfile(pin)}\n`, { flag: "wx" });
+  } else {
+    downloadQuickJs(`https://github.com/quickjs-ng/quickjs/releases/download/${quickJs.version}/${pin.asset}`, path, pin.sha256);
+  }
+  if (process.platform !== "win32") chmodSync(path, 0o755);
+  const probe = spawnSync(path, ["-e", "console.log(40 + 2)"], { encoding: "utf8", timeout: 15_000 });
+  if (probe.error) throw probe.error;
+  if (probe.status !== 0 || probe.stdout.trim() !== "42") {
+    throw new Error(`QuickJS-NG gagal melakukan self-check: ${probe.stderr.trim()}`);
+  }
+  // Check the pinned downloader's runtime detection without contacting YouTube.
+  verifyPinnedYtDlp(directory, platform);
+  const media = JSON.stringify({ id: "quickjs-probe", title: "QuickJS probe", ext: "webm", url: "https://example.invalid/probe.webm" });
+  const downloader = spawnSync(join(directory, runtimePins.ytDlp.platforms[platform].file), [
+    "--ignore-config", "--no-plugin-dirs", "--no-js-runtimes", "--js-runtimes", `quickjs:${path}`,
+    "--verbose", "--simulate", "--print", "%(id)s", "--load-info-json", "-",
+  ], { encoding: "utf8", input: media, timeout: 15_000 });
+  if (downloader.error) throw downloader.error;
+  const expectedRuntime = `[debug] JS runtimes: quickjs-ng-${quickJs.version.slice(1)}`;
+  if (downloader.status !== 0 || !downloader.stderr.split(/\r?\n/).includes(expectedRuntime) || downloader.stdout.trim() !== "quickjs-probe") {
+    throw new Error(`yt-dlp gagal mengenali QuickJS-NG: ${downloader.stderr.trim()}`);
+  }
+}
+
 if (isMainModule(process.argv[1])) {
-  const [command, directory, revision] = process.argv.slice(2);
-  if (command === "record-whisper" && directory && revision) writeWhisperReceipt(directory, revision);
-  else if (command === "record-ffmpeg" && directory && !revision) writeUnixFfmpegReceipt(directory);
-  else if (command === "verify-cpu-redistributable" && directory && !revision) verifyWindowsCpuRedistributable(directory);
+  const [command, directory, detail] = process.argv.slice(2);
+  if (command === "record-whisper" && directory && detail) writeWhisperReceipt(directory, detail);
+  else if (command === "record-ffmpeg" && directory && !detail) writeUnixFfmpegReceipt(directory);
+  else if (command === "stage-quickjs" && directory && Boolean(detail) === (process.platform === "darwin")) stageQuickJs(directory, detail);
+  else if (command === "verify-cpu-redistributable" && directory && !detail) verifyWindowsCpuRedistributable(directory);
   else throw new Error("Argumen verifikasi runtime tidak valid.");
 }
 
@@ -163,6 +234,18 @@ export function verifyPinnedYtDlp(root, platform) {
   const pin = runtimePins.ytDlp.platforms[platform];
   if (!pin) throw new Error(`Platform runtime tidak didukung: ${platform}`);
   assertRuntimeDigest(join(root, pin.file), pin.sha256);
+}
+
+export function verifyPinnedQuickJs(root, platform) {
+  const pin = quickJsPin(platform);
+  const binary = join(root, pin.file);
+  if (!lstatSync(binary).isFile()) throw new Error(`QuickJS-NG harus berupa executable reguler: ${binary}`);
+  if (platform === "macos") {
+    verifyBuildReceipt(binary, join(root, QUICKJS_RECEIPT), runtimePins.quickJs.macosSource.revision,
+      quickJsBuildProfile(pin), "QuickJS-NG");
+  } else {
+    assertRuntimeDigest(binary, pin.sha256);
+  }
 }
 
 export function verifyPinnedFfmpeg(root, platform) {
@@ -174,11 +257,15 @@ export function verifyPinnedFfmpeg(root, platform) {
   if (platform !== "macos" && platform !== "linux") {
     throw new Error(`Platform runtime tidak didukung: ${platform}`);
   }
-  const receipt = join(root, ".ffmpeg-pin");
-  if (statSync(receipt).size > 128) throw new Error("Pin build FFmpeg tidak valid.");
-  const [version, digest, profile, ...extra] = readFileSync(receipt, "utf8").trim().split(/\s+/);
-  if (version !== pin.version || !/^[a-f0-9]{64}$/.test(digest ?? "") || profile !== pin.unixReceiptProfiles[platform] || extra.length) {
-    throw new Error("Pin build FFmpeg tidak cocok. Jalankan setup runtime platform ulang.");
+  verifyBuildReceipt(join(root, "ffmpeg"), join(root, ".ffmpeg-pin"), pin.version, pin.unixReceiptProfiles[platform], "FFmpeg");
+}
+
+function verifyBuildReceipt(binary, receipt, revision, profile, label) {
+  const metadata = lstatSync(receipt);
+  if (!metadata.isFile() || metadata.size > 128) throw new Error(`Pin build ${label} tidak valid.`);
+  const [recordedRevision, digest, recordedProfile, ...extra] = readFileSync(receipt, "utf8").trim().split(/\s+/);
+  if (recordedRevision !== revision || !/^[a-f0-9]{64}$/.test(digest ?? "") || recordedProfile !== profile || extra.length) {
+    throw new Error(`Pin build ${label} tidak cocok. Jalankan setup runtime platform ulang.`);
   }
-  assertRuntimeDigest(join(root, "ffmpeg"), digest);
+  assertRuntimeDigest(binary, digest);
 }

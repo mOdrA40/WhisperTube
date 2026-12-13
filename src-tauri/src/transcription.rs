@@ -2221,7 +2221,7 @@ fn run_download(
     } else {
         DownloadTiming::Inspected
     };
-    let mut command = Command::new(yt_dlp);
+    let mut command = Command::new(&yt_dlp);
     if youtube {
         let state = context.app.state::<crate::state::AppState>();
         let inspected = state
@@ -2273,7 +2273,7 @@ fn run_download(
             "-o",
         ])
         .arg(&template)
-        .args(source_js_runtime_args(&url, context.active_pid, context.cancelled)?)
+        .args(source_js_runtime_args(&url, &yt_dlp, context.active_pid, context.cancelled)?)
         .args(cookie_jar.args())
         .args(if youtube {
             vec!["--no-simulate", "--print", YOUTUBE_DOWNLOAD_METADATA_TEMPLATE]

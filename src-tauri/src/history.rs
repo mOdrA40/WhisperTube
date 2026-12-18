@@ -75,20 +75,30 @@ pub(crate) fn storage_tree_bytes(path: &Path) -> Result<u64, String> {
     let mut total = 0u64;
     for entry in fs::read_dir(path).map_err(|e| format!("Gagal membaca job storage: {e}"))? {
         let entry = entry.map_err(|e| format!("Gagal membaca entry job storage: {e}"))?;
-        let metadata = fs::symlink_metadata(entry.path())
-            .map_err(|e| format!("Gagal membaca metadata job storage: {e}"))?;
-        if crate::durable::is_link(&metadata) {
-            // A link isn't application-owned media and must never be followed
-            // to estimate the space used by this storage tree.
-            continue;
-        }
-        if metadata.is_dir() {
-            total = total.saturating_add(storage_tree_bytes(&entry.path())?);
-        } else if metadata.is_file() {
-            total = total.saturating_add(metadata.len());
-        }
+        total = total.saturating_add(storage_entry_bytes(&entry.path())?);
     }
     Ok(total)
+}
+
+fn storage_entry_bytes(path: &Path) -> Result<u64, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        // The downloader can rename or remove a temporary file after enumeration.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("Gagal membaca metadata job storage: {error}")),
+    };
+    if crate::durable::is_link(&metadata) {
+        // Links can point outside the application-owned storage tree.
+        return Ok(0);
+    }
+    if metadata.is_dir() {
+        return storage_tree_bytes(path);
+    }
+    Ok(if metadata.is_file() {
+        metadata.len()
+    } else {
+        0
+    })
 }
 
 /// Transcription owns the storage reservation. Hold the byte count for other
@@ -1490,6 +1500,33 @@ mod tests {
     struct Fixture {
         root: PathBuf,
         database: PathBuf,
+    }
+
+    #[test]
+    fn quota_scan_ignores_a_fragment_renamed_after_enumeration() {
+        let root = tempfile::tempdir().unwrap();
+        let fragment = root
+            .path()
+            .join("source.http_dash_segments.140.NA.m4a.part-Frag34.part");
+        fs::write(&fragment, b"fragment").unwrap();
+        let entry = fs::read_dir(root.path()).unwrap().next().unwrap().unwrap();
+        let finished = fragment.with_extension("");
+        fs::rename(&fragment, &finished).unwrap();
+
+        assert_eq!(super::storage_entry_bytes(&entry.path()).unwrap(), 0);
+        assert_eq!(super::storage_tree_bytes(root.path()).unwrap(), 8);
+    }
+
+    #[test]
+    fn quota_scan_propagates_other_metadata_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let invalid = root.path().join("invalid\0name");
+        let error = fs::symlink_metadata(&invalid).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            super::storage_entry_bytes(&invalid).unwrap_err(),
+            format!("Gagal membaca metadata job storage: {error}")
+        );
     }
 
     #[test]

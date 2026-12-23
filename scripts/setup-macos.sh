@@ -38,7 +38,7 @@ if ! xcode-select -p >/dev/null 2>&1; then
   exit 1
 fi
 
-brew install cmake nasm openssl@3 pkgconf lame
+brew install cmake nasm openssl@3 pkgconf lame mpg123
 require_command cmake "CMake gagal terpasang melalui Homebrew."
 require_command make "Install Xcode Command Line Tools."
 require_command tar "Install Xcode Command Line Tools."
@@ -70,9 +70,13 @@ ffmpeg_source="$WORK/ffmpeg-${FFMPEG_VERSION}"
 ffmpeg_prefix="$WORK/ffmpeg-prefix"
 openssl_prefix="$(brew --prefix openssl@3)"
 lame_prefix="$(brew --prefix lame)"
+mpg123_prefix="$(brew --prefix mpg123)"
 # Only expose the static archive to the linker, never the Homebrew dylib.
 mkdir "$WORK/lame-static"
 cp "$lame_prefix/lib/libmp3lame.a" "$WORK/lame-static/"
+# Homebrew LAME 4.1 uses mpg123. The static archive cannot convey that
+# dependency to FFmpeg's -lmp3lame configure probe or its final link.
+cp "$mpg123_prefix/lib/libmpg123.a" "$WORK/lame-static/"
 openssl_static_pc="$WORK/openssl-static"
 mkdir "$openssl_static_pc"
 openssl_version="$(PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$openssl_prefix/lib/pkgconfig" pkg-config --modversion openssl)"
@@ -100,7 +104,11 @@ PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$openssl_static_pc" ./configure \
   --enable-version3 \
   --extra-cflags="-I$lame_prefix/include" \
   --extra-ldflags="-L$WORK/lame-static" \
-  --disable-securetransport
+  --extra-libs="$WORK/lame-static/libmpg123.a" \
+  --disable-securetransport || {
+    tail -n 40 ffbuild/config.log >&2
+    exit 1
+  }
 make -j"$(getconf _NPROCESSORS_ONLN)"
 make install
 popd >/dev/null
@@ -111,7 +119,7 @@ if [[ ! -x "$ffmpeg_prefix/bin/ffmpeg" ]]; then
 fi
 "$ffmpeg_prefix/bin/ffmpeg" -version >/dev/null
 ffmpeg_dependencies="$(otool -L "$ffmpeg_prefix/bin/ffmpeg")"
-if grep -Eq '/opt/homebrew|/usr/local/opt|/opt/local|lib(ssl|crypto)[^[:space:]]*\.dylib' <<<"$ffmpeg_dependencies"; then
+if grep -Eq '/opt/homebrew|/usr/local/opt|/opt/local|lib(ssl|crypto|mp3lame|mpg123)[^[:space:]]*\.dylib' <<<"$ffmpeg_dependencies"; then
   echo "FFmpeg masih memiliki dependency package manager macOS; build dibatalkan." >&2
   exit 1
 fi

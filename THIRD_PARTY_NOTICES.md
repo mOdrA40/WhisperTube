@@ -40,6 +40,8 @@ own licenses and notices.
   The Unix builds also link the LAME MP3 encoder from libmp3lame-dev (Linux)
   or Homebrew lame (macOS). Include its notices and corresponding source
   with the FFmpeg distribution materials. https://lame.sourceforge.io/
+  The macOS build also links Homebrew's static libmpg123 for LAME.
+  Include its notices and corresponding source. https://www.mpg123.de/
   Review the exact configuration and provide the required notices and source
   offers before redistributing binaries.
 - Tauri and its plugins: a multi-license ecosystem that includes MIT and

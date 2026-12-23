@@ -59,6 +59,36 @@ function downloadBlock(platform) {
   );
 }
 
+test("macOS FFmpeg configure sees LAME and its static mpg123 dependency", async () => {
+  const source = readFileSync("scripts/setup-macos.sh", "utf8").replaceAll("\r\n", "\n");
+  const start = source.indexOf('openssl_prefix="$(brew --prefix');
+  const end = source.indexOf('make -j', start);
+  assert.ok(start > 0 && end > start);
+  const script = `
+    set -euo pipefail
+    WORK="$PWD"
+    ffmpeg_source="$PWD/ffmpeg"
+    ffmpeg_prefix="$PWD/out"
+    brew() { echo "$WORK/$2"; }
+    pkg-config() { echo "3.0"; }
+    mkdir -p ffmpeg lame/lib mpg123/lib
+    touch lame/lib/libmp3lame.a mpg123/lib/libmpg123.a mpg123/lib/libmpg123.dylib
+    cat >ffmpeg/configure <<'EOF'
+#!/usr/bin/env bash
+printf '%s\\n' "$@"
+EOF
+    chmod +x ffmpeg/configure
+    ${source.slice(start, end)}
+    test -f "$WORK/lame-static/libmp3lame.a"
+    test -f "$WORK/lame-static/libmpg123.a"
+    test ! -e "$WORK/lame-static/libmpg123.dylib"
+  `;
+  const { stdout } = await run(bash, ["--noprofile", "--norc", "-c", script], { cwd: root });
+  assert.match(stdout, /^--enable-libmp3lame$/m);
+  assert.match(stdout, /^--extra-ldflags=-L.*\/lame-static$/m);
+  assert.match(stdout, /^--extra-libs=.*\/lame-static\/libmpg123\.a$/m);
+});
+
 for (const platform of ["macos", "linux"]) {
   for (const scenario of ["reset-then-success", "baseline-reset", "permanent-reset", "corrupt-archive"]) {
     test(`FFmpeg ${platform} download: ${scenario}`, { timeout: 25_000 }, async () => {

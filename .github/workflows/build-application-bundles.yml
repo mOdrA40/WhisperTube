@@ -47,7 +47,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-26
             package: whispertube-macos-arm64
             architecture: arm64
             metal_runner: ${{ vars.WHISPERTUBE_METAL_ARM64_RUNNER }}

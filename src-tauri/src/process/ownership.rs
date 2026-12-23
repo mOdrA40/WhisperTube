@@ -9,6 +9,8 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+use std::time::Instant;
 
 #[derive(Default)]
 struct Registry {
@@ -49,6 +51,30 @@ pub struct OwnedChild {
     reaped: bool,
     registered: bool,
     owner: Owner,
+    #[cfg(target_os = "macos")]
+    cleanup_started: Option<Instant>,
+}
+
+// Darwin can refuse a group signal while a previously killed descendant is
+// exiting. An unstable inventory is not proof of cleanup. Keep the leader
+// unreaped and let the next poll repeat the full signal and inventory checks.
+#[cfg(any(target_os = "macos", test))]
+fn darwin_cleanup_complete(
+    result: io::Result<()>,
+    started: &mut Option<Instant>,
+    now: Instant,
+) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            if now.duration_since(*started.get_or_insert(now)) < Duration::from_millis(500) {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 impl OwnedChild {
@@ -62,7 +88,14 @@ impl OwnedChild {
             // WNOWAIT reserves the leader PID/PGID until this group cleanup
             // finishes. Reaping first would allow an unrelated new process
             // to reuse the PID before the group signal is sent.
-            unix_kill_remaining_group(self.owner.pid)?;
+            let cleanup = unix_kill_remaining_group(self.owner.pid);
+            #[cfg(target_os = "macos")]
+            if !darwin_cleanup_complete(cleanup, &mut self.cleanup_started, Instant::now())? {
+                // Return rather than sleeping under the global registry lock.
+                return Ok(None);
+            }
+            #[cfg(not(target_os = "macos"))]
+            cleanup?;
         }
         let status = self.child.try_wait()?;
         if status.is_some() && !self.reaped {
@@ -236,6 +269,8 @@ fn spawn_inner(command: &mut Command, before_create: impl FnOnce()) -> io::Resul
         owner,
         reaped: false,
         registered: false,
+        #[cfg(target_os = "macos")]
+        cleanup_started: None,
     };
     // Establish RAII ownership before this fallible lock acquisition. Admission
     // may now be closed, but shutdown still waits for our shared gate and must
@@ -283,6 +318,48 @@ pub(super) fn admission_closed_for_test() -> bool {
     registry()
         .try_lock()
         .is_ok_and(|registry| registry.shutting_down)
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn darwin_requires_a_successful_recheck_after_transient_denial() {
+        let mut started = None;
+        let now = Instant::now();
+        let denied = Err(io::ErrorKind::PermissionDenied.into());
+        assert!(!darwin_cleanup_complete(denied, &mut started, now).unwrap());
+        assert!(
+            darwin_cleanup_complete(Ok(()), &mut started, now + Duration::from_millis(10)).unwrap()
+        );
+    }
+
+    #[test]
+    fn darwin_preserves_persistent_denial_and_immediate_inventory_errors() {
+        let mut started = None;
+        let now = Instant::now();
+        let denied = || Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+        for ms in [0, 100, 499] {
+            assert!(!darwin_cleanup_complete(
+                denied(),
+                &mut started,
+                now + Duration::from_millis(ms)
+            )
+            .unwrap());
+        }
+        let error =
+            darwin_cleanup_complete(denied(), &mut started, now + Duration::from_millis(500))
+                .unwrap_err();
+        assert_eq!(error.to_string(), "denied");
+        let invalid = Err(io::ErrorKind::InvalidData.into());
+        assert_eq!(
+            darwin_cleanup_complete(invalid, &mut None, now)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }
 
 #[cfg(windows)]

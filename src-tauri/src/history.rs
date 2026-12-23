@@ -211,6 +211,27 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), String> {
             pending INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY(history_id, kind)
         );
+        CREATE TABLE IF NOT EXISTS download_queue (
+            position INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            quality TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting','paused','failed','done')),
+            path TEXT,
+            source_name TEXT
+        );
+        CREATE TABLE IF NOT EXISTS download_destination (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            folder TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS downloads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL,
+            quality TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        );
         CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL,
@@ -1206,7 +1227,7 @@ pub fn copy_export(app: &AppHandle, source: &str, target: &str) -> Result<(), St
     write_export_atomically(&mut input, &target_path)
 }
 
-fn external_export_target(target: &Path, app_root: &Path) -> Result<PathBuf, String> {
+pub(crate) fn external_export_target(target: &Path, app_root: &Path) -> Result<PathBuf, String> {
     let parent = target
         .parent()
         .filter(|path| !path.as_os_str().is_empty())

@@ -80,17 +80,19 @@ fn unix_ffmpeg_build_receipt_requires_the_platform_profile_and_matching_binary()
     std::fs::write(&executable, bytes).unwrap();
     let verify =
         |profile| build_support::verify_runtime_receipt(&executable, &receipt, "9.0.2", profile);
-    std::fs::write(&receipt, format!("9.0.1 {digest} https")).unwrap();
-    assert!(verify("https").is_err());
+    std::fs::write(&receipt, format!("9.0.1 {digest} https-mp3")).unwrap();
+    assert!(verify("https-mp3").is_err());
     std::fs::write(&receipt, format!("9.0.2 {digest}")).unwrap();
-    assert!(verify("https").is_err());
+    assert!(verify("https-mp3").is_err());
     std::fs::write(&receipt, format!("9.0.2 {digest} https")).unwrap();
-    verify("https").unwrap();
-    assert!(verify("https-tls13").is_err());
-    std::fs::write(&receipt, format!("9.0.2 {digest} https-tls13")).unwrap();
-    verify("https-tls13").unwrap();
+    assert!(verify("https-mp3").is_err());
+    std::fs::write(&receipt, format!("9.0.2 {digest} https-mp3")).unwrap();
+    verify("https-mp3").unwrap();
+    assert!(verify("https-tls13-mp3").is_err());
+    std::fs::write(&receipt, format!("9.0.2 {digest} https-tls13-mp3")).unwrap();
+    verify("https-tls13-mp3").unwrap();
     std::fs::write(&executable, b"changed FFmpeg fixture").unwrap();
-    assert!(verify("https-tls13").is_err());
+    assert!(verify("https-tls13-mp3").is_err());
 }
 
 #[test]

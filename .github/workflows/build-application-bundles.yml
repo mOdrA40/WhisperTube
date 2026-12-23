@@ -136,6 +136,7 @@ jobs:
             wget \
             file \
             libxdo-dev \
+            libmp3lame-dev \
             libssl-dev \
             openssl \
             libayatana-appindicator3-dev \

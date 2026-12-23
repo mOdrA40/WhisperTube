@@ -5,6 +5,11 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import type {
+  DownloadEntry,
+  DownloadItem,
+  DownloadProgress,
+  DownloadQueueAction,
+  DownloadRecord,
   AppUpdateInfo,
   AppUpdateProgress,
   AcceleratorDownloadPayload,
@@ -145,8 +150,42 @@ export function listHistory(beforeId: number | null = null, includeCount = true)
   return invoke<HistoryPageResult>("list_history", { beforeId, ...(!includeCount && { includeCount }) });
 }
 
-export function inspectMedia(url: string, cookiesPath: string, operationId?: string) {
+export function downloadQueue(action: DownloadQueueAction) {
+  return invoke<{ folder: string | null; items: DownloadItem[] }>("download_queue", { action });
+}
+
+export function chooseDownloadFolder() {
+  return invoke<string | null>("choose_download_folder");
+}
+
+export function readPlaylist(url: string, cookiesPath: string, operationId: string, offset: number) {
+  return invoke<{ entries: DownloadEntry[]; skipped: number; hasMore: boolean }>("read_playlist", {
+    url, cookiesPath: cookiesPath || null, operationId, offset,
+  });
+}
+
+export function listDownloads(beforeId?: number) {
+  return invoke<DownloadRecord[]>("list_downloads", { beforeId });
+}
+
+export function forgetDownload(id: number) {
+  return invoke<void>("forget_download", { id });
+}
+
+export function revealDownload(id: number) {
+  return invoke<void>("reveal_download", { id });
+}
+
+export function downloadVideo(url: string, title: string, cookiesPath: string, operationId: string,
+  onProgress: (progress: DownloadProgress) => void, options?: { id: string; folder: string; quality: string }) {
+  return invoke<string | null>("download_video", {
+    url, title, cookiesPath: cookiesPath || null, operationId, options, onProgress: new Channel<DownloadProgress>(onProgress),
+  });
+}
+
+export function inspectMedia(url: string, cookiesPath: string, operationId?: string, forDownload = false) {
   return invoke<VideoMetadata>("inspect_media", {
+    ...(forDownload && { forDownload }),
     url,
     cookiesPath: cookiesPath || null,
     ...(operationId === undefined ? {} : { operationId }),

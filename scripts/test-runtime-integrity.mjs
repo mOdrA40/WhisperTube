@@ -101,7 +101,7 @@ test("QuickJS-NG rejects unapproved binaries and macOS receipts for the wrong ta
   }
 });
 
-test("macOS requires a TLS 1.3 FFmpeg receipt while Linux keeps its HTTPS receipt", () => {
+test("Unix FFmpeg receipts require MP3 and HTTPS, plus TLS 1.3 on macOS", () => {
   const temporaryRoot = realpathSync(tmpdir());
   const root = mkdtempSync(join(temporaryRoot, "runtime-ffmpeg-receipt-"));
   try {
@@ -115,9 +115,13 @@ test("macOS requires a TLS 1.3 FFmpeg receipt while Linux keeps its HTTPS receip
       assert.throws(() => verifyPinnedFfmpeg(root, platform), /Jalankan setup runtime platform ulang/);
     }
     writeFileSync(receipt, `${pin} https\n`);
+    assert.throws(() => verifyPinnedFfmpeg(root, "linux"), /Jalankan setup runtime platform ulang/);
+    writeFileSync(receipt, `${pin} https-mp3\n`);
     verifyPinnedFfmpeg(root, "linux");
     assert.throws(() => verifyPinnedFfmpeg(root, "macos"), /Jalankan setup runtime platform ulang/);
     writeFileSync(receipt, `${pin} https-tls13\n`);
+    assert.throws(() => verifyPinnedFfmpeg(root, "macos"), /Jalankan setup runtime platform ulang/);
+    writeFileSync(receipt, `${pin} https-tls13-mp3\n`);
     verifyPinnedFfmpeg(root, "macos");
     writeFileSync(file, "modified FFmpeg fixture");
     assert.throws(() => verifyPinnedFfmpeg(root, "macos"), /Checksum runtime tidak cocok/);

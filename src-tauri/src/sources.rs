@@ -22,6 +22,8 @@ use crate::{
 
 mod duration_probe;
 pub(crate) mod local;
+pub(crate) mod queue;
+pub(crate) mod video;
 #[cfg(test)]
 pub(crate) use duration_probe::checked_probe_download;
 #[cfg(test)]
@@ -1275,6 +1277,7 @@ pub async fn inspect_media(
     active_pid: Arc<Mutex<Option<u32>>>,
     cancelled: Arc<AtomicBool>,
     operation: crate::state::OperationGuard,
+    for_download: bool,
 ) -> Result<VideoMetadata, String> {
     tokio::task::spawn_blocking(move || {
         let _operation = operation;
@@ -1364,9 +1367,12 @@ pub async fn inspect_media(
             MAX_METADATA_TITLE_BYTES,
         )?;
         let channel = metadata_channel(&value)?;
-        *app.state::<crate::state::AppState>().youtube_audio.lock()
-            .map_err(|_| "Pilihan audio YouTube terkunci.")? =
-            is_youtube_url(&safe_url).then(|| YouTubeAudio::inspected(&value)).flatten();
+        // A separate download must not replace the track chosen for a pending transcript.
+        if !for_download {
+            *app.state::<crate::state::AppState>().youtube_audio.lock()
+                .map_err(|_| "Pilihan audio YouTube terkunci.")? =
+                is_youtube_url(&safe_url).then(|| YouTubeAudio::inspected(&value)).flatten();
+        }
         Ok(VideoMetadata {
             audio_recovered: false,
             id: required_metadata_text(&value, "id", "unknown", MAX_METADATA_ID_BYTES)?,

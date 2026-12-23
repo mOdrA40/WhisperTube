@@ -2041,7 +2041,7 @@ const YOUTUBE_DOWNLOAD_METADATA_TEMPLATE: &str = concat!(
 const DOWNLOADED_FILE_MARKER: &str = "WT_DOWNLOADED_FILE=";
 const DOWNLOADED_FILE_TEMPLATE: &str = "after_move:WT_DOWNLOADED_FILE=%(filepath)j";
 
-fn verified_download_path(
+pub(crate) fn verified_download_path(
     job_dir: &Path,
     reported_path: &str,
     max_bytes: u64,

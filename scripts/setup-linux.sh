@@ -47,7 +47,7 @@ if ! pkg-config --exists webkit2gtk-4.1; then
 Dependency Tauri WebKitGTK 4.1 belum ditemukan.
 Untuk Ubuntu/Debian, jalankan:
 sudo apt-get update
-sudo apt-get install libwebkit2gtk-4.1-dev build-essential curl wget file perl libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils nasm xz-utils
+sudo apt-get install libwebkit2gtk-4.1-dev build-essential curl wget file perl libxdo-dev libssl-dev libmp3lame-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils nasm xz-utils
 EOF
   exit 1
 fi
@@ -85,6 +85,7 @@ pushd "$ffmpeg_source" >/dev/null
   --disable-doc \
   --disable-ffplay \
   --disable-ffprobe \
+  --enable-libmp3lame \
   --enable-openssl \
   --enable-version3 \
   --pkg-config-flags=--static \

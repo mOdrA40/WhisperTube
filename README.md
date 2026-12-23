@@ -51,6 +51,22 @@ Choose **OpenAI · Whisper** or **Alibaba · Qwen** in the provider dropdown; on
 
 Supported source families include YouTube, TikTok, X/Twitter, Facebook, Instagram, Reddit, Twitch, Vimeo, Dailymotion, Pinterest, LinkedIn, Tumblr, Bilibili, and VK. Support is based on the current yt-dlp extractor and can change as each platform changes.
 
+**Download without transcription** — Paste a link, select **Check video**, then **Download MP4** and choose a new filename. No AI model is required. The source must provide video and audio tracks compatible with MP4. Limits are 8 hours of media, 4 GiB per output file and 2 hours of download time. Temporary files may use up to about 8 GiB in the destination folder. You can cancel the download. Downloads stay outside transcription history.
+
+### Downloader
+
+Choose **Single video** or **Playlist**, paste a URL and select MP4 (360p, 480p, 720p, 1080p, 1440p or 2160p/4K) or stereo MP3 at 192 kbps. MP4 resolution is a height ceiling. A source without an eligible stream fails instead of being upscaled. Select **Add to queue** to load up to 100 playlist entries at a time. Each entry keeps its selected format. Remove unwanted entries, choose a folder and select **Download**.
+
+Choose 1–4 **Simultaneous downloads** (default 2). Each video shows progress, transfer size, speed and time remaining when available. The ≈ symbol marks estimates. Merging or conversion may change the final size.
+
+**Pause queue** stops all active transfers. You can close the app and select **Resume** in Downloader after reopening. The queue runs in order and never restarts automatically. Choose another folder if the original drive is unavailable. For failed entries select **Retry**, then start the queue.
+
+Local SQLite stores URLs, titles, formats, order, status and the destination folder. The app keeps partial files under `download-parts` in its data directory. yt-dlp resumes compatible byte ranges or fragments when available. A changed stream or a server without range support may require restarting the download. Interrupted MP3 conversion restarts from the downloaded source. Allow space on both the app drive and destination drive.
+
+Removing a queue entry discards its partial data. Download history is separate. Removing a history record or resetting app data leaves exported files intact. Reset clears the queue and partial files.
+
+Linux and macOS developers must rerun runtime setup to enable MP3 encoding.
+
 For predictable disk and memory use, transcription is limited to on-demand media and completed live replays with a known duration of at most 8 hours. Inference runs in sections of approximately five minutes, with validated checkpoints for retry. Active live streams and upcoming streams are rejected before download. See [Resuming transcription](#resuming-transcription) for the quality and memory limits.
 
 YouTube replays still marked `post_live` can be inspected once the stream has
@@ -335,7 +351,7 @@ Install Tauri's system dependencies first:
 
 ```bash
 sudo apt-get update
-sudo apt-get install libwebkit2gtk-4.1-dev build-essential curl wget file perl libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils cmake pkg-config git nasm xz-utils
+sudo apt-get install libwebkit2gtk-4.1-dev build-essential curl wget file perl libxdo-dev libssl-dev libmp3lame-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils cmake pkg-config git nasm xz-utils
 ```
 
 Then run:

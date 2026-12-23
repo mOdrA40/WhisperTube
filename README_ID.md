@@ -51,6 +51,19 @@ Pilih **OpenAI · Whisper** atau **Alibaba · Qwen** melalui dropdown penyedia; 
 
 Platform yang dicakup antara lain YouTube, TikTok, X/Twitter, Facebook, Instagram, Reddit, Twitch, Vimeo, Dailymotion, Pinterest, LinkedIn, Tumblr, Bilibili, dan VK. Dukungan mengikuti extractor yt-dlp yang terpasang dan dapat berubah saat platform memperbarui sistemnya.
 
+**Unduh video tanpa transkripsi** — Tempel tautan, pilih **Periksa video** lalu **Unduh MP4**, dan pilih nama file baru. Model AI tidak diperlukan. Unduhan membutuhkan trek video dan audio yang dapat digabungkan dalam MP4. Batasnya 8 jam durasi media, 4 GiB per file akhir dan 2 jam waktu unduh. File sementara dapat memakai hingga sekitar 8 GiB di folder tujuan. Unduhan bisa dibatalkan dan tidak ditambahkan ke riwayat transkripsi.
+
+### Downloader
+
+1. Pilih **Downloader** lalu **Satu video** atau **Playlist**. Tempel URL dan pilih MP4 (360p, 480p, 720p, 1080p, 1440p, 2160p/4K) atau MP3 stereo 192 kbps. Resolusi adalah batas tinggi gambar, bukan jaminan kualitas sumber. Jika tidak ada trek di bawah atau tepat pada batas tersebut, item gagal.
+2. Pilih **Tambah ke antrean**. Playlist dimuat per 100 entri. Setiap item mempertahankan format saat ditambahkan. Hapus item yang tidak diinginkan dan pilih folder tujuan.
+3. Pilih 1–4 **Unduhan bersamaan** (bawaan 2), lalu tekan **Unduh**. Tiap video menampilkan progres, ukuran transfer, kecepatan, dan sisa waktu jika tersedia. Tanda ≈ berarti perkiraan. Ukuran akhir setelah penggabungan atau konversi bisa berbeda.
+4. **Jeda antrean** menghentikan semua transfer aktif. Tutup aplikasi kapan saja, lalu buka **Downloader** dan tekan **Lanjutkan**. Antrean berjalan sesuai urutan dan tidak dimulai otomatis. Jika folder tujuan tidak tersedia, pilih folder baru. Untuk item gagal, pilih **Coba lagi** lalu mulai antrean.
+5. SQLite lokal menyimpan URL, judul, format, urutan, status, dan folder tujuan. File parsial ada di `download-parts` dalam data aplikasi. yt-dlp memakai kembali byte atau fragmen yang tersedia bila server dan trek mendukungnya. Jika sumber berubah atau menolak permintaan rentang, unduhan bisa dimulai ulang. Konversi MP3 yang terputus diulang dari file sumber yang sudah diunduh.
+6. Menghapus item antrean juga menghapus cache parsialnya. **Riwayat unduhan** terpisah dari antrean. Menghapus catatan atau mereset aplikasi tidak menghapus hasil di folder tujuan. Reset menghapus antrean dan cache parsial. Sediakan ruang untuk file sementara di drive aplikasi dan salinan akhir di drive tujuan.
+
+Pengembang Linux dan macOS perlu menjalankan ulang skrip setup runtime untuk mengaktifkan encoder MP3.
+
 Untuk menjaga pemakaian disk dan memori tetap terprediksi, transkripsi dibatasi pada media non-live dan replay live yang sudah selesai dengan durasi pasti maksimal 8 jam. Inferensi berjalan per bagian sekitar lima menit dengan checkpoint tervalidasi untuk melanjutkan pekerjaan yang terputus. Live stream aktif dan siaran mendatang ditolak sebelum download. Batas kualitas dan memori dijelaskan pada bagian melanjutkan transkripsi di bawah.
 
 ## Fitur
@@ -227,7 +240,7 @@ Pasang dependency Tauri:
 
 ```bash
 sudo apt-get update
-sudo apt-get install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils cmake pkg-config git nasm xz-utils
+sudo apt-get install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libmp3lame-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils cmake pkg-config git nasm xz-utils
 ```
 
 Kemudian:

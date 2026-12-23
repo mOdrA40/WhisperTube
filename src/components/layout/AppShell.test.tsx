@@ -14,9 +14,9 @@ afterEach(() => {
 });
 
 it.each([
-  ["en", ["Transcribe", "History", "Settings"]],
-  ["id", ["Transkripsi", "Riwayat", "Pengaturan"]],
-  ["zh", ["转录", "历史记录", "设置"]],
+  ["en", ["Transcribe", "Downloader", "History", "Settings"]],
+  ["id", ["Transkripsi", "Downloader", "Riwayat", "Pengaturan"]],
+  ["zh", ["转录", "下载中心", "历史记录", "设置"]],
 ] as const)("keeps %s navigation named when responsive labels are hidden", (language, names) => {
   window.localStorage.setItem("whispertube.ui-language", language);
   vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Windows");
@@ -33,10 +33,10 @@ it.each([
     label.style.display = "none";
   });
   const navigation = within(screen.getByRole("navigation"));
-  expect(navigation.getAllByRole("button")).toHaveLength(3);
+  expect(navigation.getAllByRole("button")).toHaveLength(4);
   names.forEach((name, index) => {
     const button = navigation.getByRole("button", { name });
     fireEvent.click(button);
-    expect(onTabChange).toHaveBeenLastCalledWith(["transcribe", "history", "settings"][index]);
+    expect(onTabChange).toHaveBeenLastCalledWith(["transcribe", "downloader", "history", "settings"][index]);
   });
 });

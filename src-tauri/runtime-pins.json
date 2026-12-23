@@ -50,7 +50,7 @@
   },
   "ffmpeg": {
     "version": "9.0.2",
-    "unixReceiptProfiles": {"linux": "https", "macos": "https-tls13"},
+    "unixReceiptProfiles": {"linux": "https-mp3", "macos": "https-tls13-mp3"},
     "sourceSha256": "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e",
     "windowsArchiveSha256": "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba",
     "windowsBinarySha256": "3256173f3f8bffd7df12227c68adf68025edb1832273a9530688a7bb1ed8edec"

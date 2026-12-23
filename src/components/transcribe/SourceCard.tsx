@@ -6,7 +6,7 @@ import { CircleNotchIcon } from "@phosphor-icons/react/dist/csr/CircleNotch";
 import { XIcon } from "@phosphor-icons/react/dist/csr/X";
 import { VideoCameraIcon } from "@phosphor-icons/react/dist/csr/VideoCamera";
 import type { VideoMetadata } from "../../types";
-import { formatDuration } from "../../lib/format";
+import { formatBytes, formatDuration } from "../../lib/format";
 import { useI18n } from "../../i18n";
 
 type SourceCardProps = {
@@ -18,6 +18,9 @@ type SourceCardProps = {
   hasResult: boolean;
   onUrlChange: (url: string) => void;
   onInspect: () => void;
+  onDownloadVideo?: () => void;
+  videoBytes?: number | null;
+  savedVideo?: string | null;
   onImportAudio?: () => void;
   onCancel: () => void;
   onClear: () => void;
@@ -33,6 +36,9 @@ export function SourceCard({
   hasResult,
   onUrlChange,
   onInspect,
+  onDownloadVideo,
+  videoBytes,
+  savedVideo,
   onImportAudio,
   onCancel,
   onClear,
@@ -89,7 +95,7 @@ export function SourceCard({
               {inspecting ? (
                 <>
                   {cancelling ? <CircleNotchIcon aria-hidden="true" className="spin" size={17} /> : <StopCircleIcon aria-hidden="true" size={17} />}
-                  <span>{cancelling ? t("source.cancelling") : t("source.cancelChecking")}</span>
+                  <span>{cancelling ? t("source.cancelling") : t(videoBytes != null ? "source.cancelVideo" : "source.cancelChecking")}</span>
                 </>
               ) : (
                 <>
@@ -104,7 +110,17 @@ export function SourceCard({
             <button type="button" className="secondary-button" onClick={onImportAudio} disabled={busy || inspecting}>
               {t("source.importAudio")}
             </button>
+            {metadata && metadata.source !== "Local audio" && onDownloadVideo && (
+              <button type="button" className="secondary-button" onClick={onDownloadVideo} disabled={busy || inspecting}>
+                {videoBytes != null && <CircleNotchIcon aria-hidden="true" className="spin" size={16} />}
+                {t("source.downloadVideo")}
+              </button>
+            )}
           </div>
+          {videoBytes != null && <p role="status" className="video-download-status">
+            {t("source.videoWorking", { size: formatBytes(videoBytes) })}
+          </p>}
+          {savedVideo && <p role="status" className="video-download-status">{t("source.videoSaved", { path: savedVideo })}</p>}
           <p className="hero-footer-tips">{t("source.audioHint")}</p>
           <div className="hero-footer-tips">
             <span>{t("source.memberHint")}</span>

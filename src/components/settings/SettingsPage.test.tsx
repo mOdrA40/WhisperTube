@@ -235,7 +235,7 @@ describe("SettingsPage local data reset", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Reset WhisperTube data" }));
     expect(screen.getByRole("dialog")).toBeTruthy();
-    expect(screen.getByText("3 saved history item(s) and files in transcription jobs")).toBeTruthy();
+    expect(screen.getByText("3 transcription records and their job files. Reset clears the queue, partial files and download history. Exported files are kept.")).toBeTruthy();
     expect(onResetUserData).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "Keep my data" }));

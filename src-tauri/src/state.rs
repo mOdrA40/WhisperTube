@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -16,6 +16,7 @@ pub enum OperationState {
     RuntimeInstalling(String),
     ModelDeleting(String),
     Inspecting,
+    QueueDownloads,
     HistoryReading,
     HistoryDeleting,
     HistoryExporting,
@@ -28,12 +29,14 @@ pub enum OperationState {
 pub struct OperationGuard {
     state: Arc<Mutex<OperationState>>,
     operation: OperationState,
+    download_id: Option<String>,
     cancellation_ids: Arc<Mutex<CancellationIds>>,
 }
 
 #[derive(Default)]
 struct CancellationIds {
     active: Option<String>,
+    downloads: HashMap<String, (String, Arc<AtomicBool>)>,
     before_start: VecDeque<String>,
 }
 
@@ -44,11 +47,38 @@ impl OperationGuard {
         cancellation: Option<&AtomicBool>,
         id: Option<&str>,
     ) -> Result<Self, String> {
+        Self::reserve_inner(state, operation, cancellation, id, None)
+    }
+
+    pub fn reserve_download(
+        state: &AppState,
+        id: &str,
+        item: &str,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        Self::reserve_inner(
+            state,
+            OperationState::QueueDownloads,
+            None,
+            Some(id),
+            Some((item.to_owned(), cancelled)),
+        )
+    }
+
+    fn reserve_inner(
+        state: &AppState,
+        operation: OperationState,
+        cancellation: Option<&AtomicBool>,
+        id: Option<&str>,
+        download: Option<(String, Arc<AtomicBool>)>,
+    ) -> Result<Self, String> {
         let mut active = state
             .operation
             .lock()
             .map_err(|_| "State operasi terkunci")?;
-        if *active != OperationState::Idle {
+        if *active != OperationState::Idle
+            && !(download.is_some() && *active == OperationState::QueueDownloads)
+        {
             return Err(operation_conflict_message(&active));
         }
         let mut ids = state
@@ -61,7 +91,20 @@ impl OperationGuard {
             ids.before_start.remove(index);
             return Err("Job dibatalkan.".into());
         }
-        ids.active = id.map(str::to_owned);
+        let download_id = if let Some((item, token)) = download {
+            let key = id.ok_or("ID unduhan tidak tersedia.")?.to_owned();
+            if ids.downloads.len() >= 4
+                || ids.downloads.contains_key(&key)
+                || ids.downloads.values().any(|(other, _)| other == &item)
+            {
+                return Err("Batas unduhan paralel tercapai atau video sudah aktif.".into());
+            }
+            ids.downloads.insert(key.clone(), (item, token));
+            Some(key)
+        } else {
+            ids.active = id.map(str::to_owned);
+            None
+        };
         *active = operation.clone();
         if let Some(cancellation) = cancellation {
             cancellation.store(false, Ordering::SeqCst);
@@ -69,6 +112,7 @@ impl OperationGuard {
         Ok(Self {
             state: Arc::clone(&state.operation),
             operation,
+            download_id,
             cancellation_ids: Arc::clone(&state.cancellation_ids),
         })
     }
@@ -176,6 +220,10 @@ impl OperationGuard {
                 .cancellation_ids
                 .lock()
                 .map_err(|_| "State pembatalan terkunci")?;
+            if let Some((_, token)) = ids.downloads.get(id) {
+                token.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
             if ids.active.as_deref() != Some(id) {
                 if !ids.before_start.iter().any(|pending| pending == id) {
                     // Retain only a bounded number of delayed UI requests.
@@ -188,6 +236,18 @@ impl OperationGuard {
             }
         }
         let should_cancel = match &*active {
+            OperationState::QueueDownloads => {
+                for (_, token) in state
+                    .cancellation_ids
+                    .lock()
+                    .map_err(|_| "State pembatalan terkunci")?
+                    .downloads
+                    .values()
+                {
+                    token.store(true, Ordering::SeqCst);
+                }
+                false
+            }
             OperationState::Finalizing => {
                 return Err(
                     "job_finalizing:Hasil sedang disimpan dan tidak dapat dibatalkan.".into(),
@@ -239,6 +299,12 @@ impl Drop for OperationGuard {
         if let Ok(mut active) = self.state.lock() {
             if *active == self.operation {
                 if let Ok(mut ids) = self.cancellation_ids.lock() {
+                    if let Some(id) = &self.download_id {
+                        ids.downloads.remove(id);
+                        if !ids.downloads.is_empty() {
+                            return;
+                        }
+                    }
                     ids.active = None;
                 }
                 *active = OperationState::Idle;
@@ -266,6 +332,7 @@ fn operation_conflict_message(operation: &OperationState) -> String {
         OperationState::ModelDeleting(model_id) => {
             format!("Model {model_id} sedang dihapus.")
         }
+        OperationState::QueueDownloads => "Antrean unduhan sedang berjalan.".into(),
         OperationState::Inspecting => "Pemeriksaan metadata sedang berjalan.".into(),
         OperationState::HistoryReading => {
             "History sedang dibaca. Tunggu sampai selesai terlebih dahulu.".into()
@@ -357,6 +424,33 @@ mod tests {
     use super::{AppState, JobGuard, OperationGuard, OperationState};
     use std::sync::{mpsc, Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn queue_slots_are_bounded_independent_and_exclusive_until_last_drop() {
+        let state = AppState::default();
+        let reserve =
+            |id: &str, item: &str, token| OperationGuard::reserve_download(&state, id, item, token);
+        let a = Arc::default();
+        let b = Arc::default();
+        let first = reserve("a", "1", Arc::clone(&a)).unwrap();
+        assert!(reserve("b", "1", Arc::default()).is_err());
+        assert!(reserve("a", "2", Arc::default()).is_err());
+        OperationGuard::request_cancel(&state, Some("late")).unwrap();
+        assert!(reserve("late", "2", Arc::default()).is_err());
+        let second = reserve("b", "2", Arc::clone(&b)).unwrap();
+        let third = reserve("c", "3", Arc::default()).unwrap();
+        let fourth = reserve("d", "4", Arc::default()).unwrap();
+        assert!(reserve("e", "5", Arc::default()).is_err());
+        OperationGuard::request_cancel(&state, Some("a")).unwrap();
+        assert!(a.load(super::Ordering::SeqCst));
+        assert!(!b.load(super::Ordering::SeqCst));
+        drop((first, third, fourth));
+        assert!(OperationGuard::reserve_data_reset(&state).is_err());
+        OperationGuard::request_cancel(&state, None).unwrap();
+        assert!(b.load(super::Ordering::SeqCst));
+        drop(second);
+        assert!(OperationGuard::reserve_data_reset(&state).is_ok());
+    }
 
     #[test]
     fn cancel_before_reservation_only_applies_to_the_matching_operation() {

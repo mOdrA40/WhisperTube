@@ -60,6 +60,9 @@ type TranscribePageProps = {
   onTabChange: (tab: AppTab) => void;
   onUrlChange: (url: string) => void;
   onInspect: () => void;
+  onDownloadVideo?: () => void;
+  videoBytes?: number | null;
+  savedVideo?: string | null;
   onImportAudio?: () => void;
   onClear: () => void;
   onCancelInspection: () => void;
@@ -123,6 +126,9 @@ export function TranscribePage({
   onTabChange,
   onUrlChange,
   onInspect,
+  onDownloadVideo,
+  videoBytes,
+  savedVideo,
   onImportAudio,
   onClear,
   onCancelInspection,
@@ -161,6 +167,9 @@ export function TranscribePage({
           hasResult={hasResult}
           onUrlChange={onUrlChange}
           onInspect={onInspect}
+          onDownloadVideo={onDownloadVideo}
+          videoBytes={videoBytes}
+          savedVideo={savedVideo}
           onImportAudio={onImportAudio}
           onCancel={onCancelInspection}
           onClear={onClear}

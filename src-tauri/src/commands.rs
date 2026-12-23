@@ -297,12 +297,189 @@ pub async fn inspect_local_audio(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+pub async fn choose_download_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CommandResult<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    crate::wait_for_startup(&app).await;
+    let operation = OperationGuard::reserve_history_export(&state)?;
+    Ok(tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let _operation = operation;
+        let Some(folder) = app.dialog().file().blocking_pick_folder() else {
+            return Ok(None);
+        };
+        let path = folder
+            .into_path()
+            .map_err(|e| format!("Lokasi tidak valid: {e}"))?;
+        if !path.is_absolute() || !path.is_dir() {
+            return Err("Folder tidak tersedia.".into());
+        }
+        let label = path.to_str().ok_or("Nama folder tidak valid.")?.to_owned();
+        sources::queue::set_folder(&history::open_connection(&app)?, &label)?;
+        Ok(Some(label))
+    })
+    .await
+    .map_err(|e| format!("Gagal memilih folder: {e}"))??)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn download_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: sources::queue::Action,
+) -> CommandResult<sources::queue::Snapshot> {
+    crate::wait_for_startup(&app).await;
+    let operation = OperationGuard::reserve_history_export(&state)?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        sources::queue::apply(
+            &mut history::open_connection(&app)?,
+            &crate::paths::app_data_dir(&app)?,
+            action,
+        )
+    })
+    .await
+    .map_err(|e| format!("Gagal mengakses antrean unduhan: {e}"))??)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn read_playlist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    cookies_path: Option<String>,
+    operation_id: String,
+    offset: u32,
+) -> CommandResult<sources::video::Playlist> {
+    crate::wait_for_startup(&app).await;
+    validate_progress_operation_id(Some(&operation_id))?;
+    let operation = OperationGuard::reserve_inspecting(&state, Some(&operation_id))?;
+    let pid = state.active_pid.clone();
+    let cancelled = state.inspect_cancelled.clone();
+    Ok(tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        sources::video::playlist(
+            &app,
+            &url,
+            cookies_path.as_deref(),
+            offset,
+            &pid,
+            &cancelled,
+        )
+    })
+    .await
+    .map_err(|e| format!("Gagal membaca playlist: {e}"))??)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn list_downloads(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    before_id: Option<i64>,
+) -> CommandResult<Vec<sources::video::Record>> {
+    crate::wait_for_startup(&app).await;
+    let operation = OperationGuard::reserve_history_read(&state)?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        sources::video::records(&history::open_connection(&app)?, before_id)
+    })
+    .await
+    .map_err(|e| format!("Gagal membaca riwayat unduhan: {e}"))??)
+}
+
+#[tauri::command]
+pub async fn forget_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+) -> CommandResult<()> {
+    crate::wait_for_startup(&app).await;
+    let operation = OperationGuard::reserve_history_delete(&state)?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        sources::video::forget(&history::open_connection(&app)?, id)
+    })
+    .await
+    .map_err(|e| format!("Gagal menghapus catatan: {e}"))??)
+}
+
+#[tauri::command]
+pub async fn reveal_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+) -> CommandResult<()> {
+    crate::wait_for_startup(&app).await;
+    let operation = OperationGuard::reserve_history_reveal(&state)?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        sources::video::reveal(&app, id)
+    })
+    .await
+    .map_err(|e| format!("Gagal membuka folder: {e}"))??)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn download_video(
+    app: AppHandle,
+    url: String,
+    title: String,
+    options: Option<sources::video::Options>,
+    cookies_path: Option<String>,
+    operation_id: String,
+    on_progress: tauri::ipc::Channel<sources::video::Progress>,
+) -> CommandResult<Option<String>> {
+    use tauri::Manager;
+    let state = app.state::<AppState>();
+    crate::wait_for_startup(&app).await;
+    validate_progress_operation_id(Some(&operation_id))?;
+    let (operation, active_pid, cancelled) = if let Some(item) = &options {
+        let cancelled = std::sync::Arc::default();
+        (
+            OperationGuard::reserve_download(
+                &state,
+                &operation_id,
+                &item.id,
+                std::sync::Arc::clone(&cancelled),
+            )?,
+            Default::default(),
+            cancelled,
+        )
+    } else {
+        (
+            OperationGuard::reserve_inspecting(&state, Some(&operation_id))?,
+            state.active_pid.clone(),
+            state.inspect_cancelled.clone(),
+        )
+    };
+    Ok(tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        sources::video::download(
+            &app,
+            sources::video::Request {
+                url,
+                title,
+                options,
+                cookies_path,
+            },
+            &active_pid,
+            &cancelled,
+            on_progress,
+        )
+    })
+    .await
+    .map_err(|e| format!("Unduhan video gagal dijalankan: {e}"))??)
+}
+
+#[tauri::command(rename_all = "camelCase")]
 pub async fn inspect_media(
     app: AppHandle,
     state: State<'_, AppState>,
     url: String,
     cookies_path: Option<String>,
     operation_id: Option<String>,
+    for_download: Option<bool>,
 ) -> CommandResult<VideoMetadata> {
     crate::wait_for_startup(&app).await;
     validate_progress_operation_id(operation_id.as_deref())?;
@@ -314,6 +491,7 @@ pub async fn inspect_media(
         state.active_pid.clone(),
         state.inspect_cancelled.clone(),
         operation,
+        for_download.unwrap_or(false),
     )
     .await?)
 }

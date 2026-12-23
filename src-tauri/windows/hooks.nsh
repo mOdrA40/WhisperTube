@@ -161,6 +161,7 @@ FunctionEnd
   !insertmacro WHISPERTUBE_PURGE_OWNED_DIR "$LOCALAPPDATA\app.whispertube.local\jobs"
   !insertmacro WHISPERTUBE_PURGE_OWNED_DIR "$LOCALAPPDATA\app.whispertube.local\runtime"
   !insertmacro WHISPERTUBE_PURGE_OWNED_DIR "$LOCALAPPDATA\app.whispertube.local\cookie-jars"
+  !insertmacro WHISPERTUBE_PURGE_OWNED_DIR "$LOCALAPPDATA\app.whispertube.local\download-parts"
   !insertmacro WHISPERTUBE_PURGE_OWNED_DIR "$LOCALAPPDATA\app.whispertube.local\branding"
   Delete "$LOCALAPPDATA\app.whispertube.local\whispertube.db"
   ; Never discard recovery files when the main database is still in use.

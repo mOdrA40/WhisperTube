@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { inspectLocalAudio, pickLocalAudio } from "./tauri";
+import { chooseDownloadFolder, downloadQueue, downloadVideo, forgetDownload, inspectLocalAudio, listDownloads, pickLocalAudio, readPlaylist, revealDownload } from "./tauri";
 import type { TranscriptRequest, TranscriptResult } from "../types";
 import { checkForAppUpdate, disposeAppUpdate, deleteModel, discardJobCache, downloadModel, exportTranscriptFile, getTranscriptionResumeStage, inspectMedia, installAppUpdate, listHistory, listJobCache, startTranscription, deleteHistoryFiles, listHistoryFiles, revealHistoryFile } from "./tauri";
 
@@ -16,6 +16,30 @@ vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(), open: vi.fn() }));
 
 describe("Tauri IPC contracts", () => {
+  it("sends bounded queue options and keeps download inspection separate from transcription", async () => {
+    const url = "https://vimeo.com/123";
+    const onProgress = vi.fn();
+    await inspectMedia(url, "", "one", true);
+    expect(invoke).toHaveBeenCalledWith("inspect_media", { url, operationId: "one", cookiesPath: null, forDownload: true });
+    await readPlaylist(url, "", "two", 100);
+    expect(invoke).toHaveBeenCalledWith("read_playlist", { url, operationId: "two", cookiesPath: null, offset: 100 });
+    await chooseDownloadFolder();
+    expect(invoke).toHaveBeenCalledWith("choose_download_folder");
+    await downloadQueue({ type: "load" });
+    expect(invoke).toHaveBeenCalledWith("download_queue", { action: { type: "load" } });
+    const options = { id: "a".repeat(32), folder: "D:/Movies", quality: "2160" };
+    await downloadVideo(url, "Ocean", "", "three", onProgress, options);
+    expect(invoke).toHaveBeenCalledWith("download_video", {
+      url, title: "Ocean", cookiesPath: null, operationId: "three", onProgress: expect.objectContaining({ onmessage: onProgress }), options,
+    });
+    await listDownloads(20);
+    await revealDownload(12);
+    await forgetDownload(12);
+    expect(invoke).toHaveBeenCalledWith("list_downloads", { beforeId: 20 });
+    expect(invoke).toHaveBeenCalledWith("reveal_download", { id: 12 });
+    expect(invoke).toHaveBeenCalledWith("forget_download", { id: 12 });
+  });
+
   it("opens one local audio file and sends the selected path through IPC", async () => {
     vi.mocked(open).mockResolvedValueOnce("D:/audio 日本.mp3");
     const path = await pickLocalAudio();

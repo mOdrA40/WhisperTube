@@ -1,3 +1,4 @@
+import { useDownloader } from "./useDownloader";
 import { isQwenModel, supportsModelBackend } from "../lib/models";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -11,6 +12,7 @@ import {
   discardJobCache as discardJobCacheRequest,
   disposeAppUpdate,
   downloadModel,
+  downloadVideo,
   exportTranscriptFile,
   getJobStorageUsage,
   getSystemStatus,
@@ -149,6 +151,9 @@ export function useWhisperTube() {
   const localImportCancelled = useRef(false);
   const inspectionOperation = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [videoBytes, setVideoBytes] = useState<number | null>(null);
+  const [savedVideo, setSavedVideo] = useState<string | null>(null);
+  useEffect(() => setSavedVideo(null), [metadata]);
   const [inspecting, setInspecting] = useState(false);
   const [cancellingInspection, setCancellingInspection] = useState(false);
   const [resettingData, setResettingData] = useState(false);
@@ -161,6 +166,7 @@ export function useWhisperTube() {
   } | null>(null);
   const resolvedResumeSource = useRef<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const downloader = useDownloader(cookiesPath, createOperationId, setError);
   const modelDownloadRequest = useRef<{ id: string; operationId: string } | null>(null);
   const transcriptionOperation = useRef<string | null>(null);
   const runtimeInstall = useRef<{ backend: string; operationId: string } | null>(null);
@@ -525,7 +531,7 @@ export function useWhisperTube() {
   const modelDownloadActive = Object.keys(downloadingModel).length > 0;
   const appUpdateInstalling = appUpdateStatus === "installing";
   const foregroundOperationActive = Boolean(
-    busy || inspecting || resettingData || deletingModel || historyOperation || modelDownloadActive || installingCuda || installingAccelerator || appUpdateInstalling || refreshingSystem,
+    downloader.active || busy || inspecting || resettingData || deletingModel || historyOperation || modelDownloadActive || installingCuda || installingAccelerator || appUpdateInstalling || refreshingSystem,
   );
   const resumeUrl = metadata?.webpageUrl;
   const resumeDuration = metadata?.duration;
@@ -631,6 +637,30 @@ export function useWhisperTube() {
     setAppUpdateError(null);
   }
 
+  async function handleDownloadVideo() {
+    if (operationActive || inspectionOperation.current !== null || !metadata || metadata.source === "Local audio") return;
+    const operationId = createOperationId();
+    inspectionOperation.current = operationId;
+    setInspecting(true);
+    setCancellingInspection(false);
+    setVideoBytes(0);
+    setSavedVideo(null);
+    setError(null);
+    try {
+      const path = await downloadVideo(metadata.webpageUrl, metadata.title, cookiesPath, operationId, ({ bytes }) => {
+        if (inspectionOperation.current === operationId) setVideoBytes(bytes);
+      });
+      setSavedVideo(path);
+    } catch (cause) {
+      if (errorCode(cause) !== "operation_cancelled") setError(friendlyError(cause));
+    } finally {
+      inspectionOperation.current = null;
+      setVideoBytes(null);
+      setInspecting(false);
+      setCancellingInspection(false);
+    }
+  }
+
   async function inspectVideo() {
     if (operationActive || inspectionOperation.current !== null) return;
     if (!url.trim()) {
@@ -729,6 +759,7 @@ export function useWhisperTube() {
     setResettingData(true);
     try {
       await resetUserDataRequest();
+      downloader.reset();
       try {
         window.localStorage.removeItem(COOKIES_PATH_STORAGE_KEY);
       } catch {
@@ -1178,6 +1209,10 @@ export function useWhisperTube() {
     acceleratorWarning,
     refreshSystem: refreshSystemFromUi,
     inspectVideo,
+    downloader,
+    downloadVideo: handleDownloadVideo,
+    videoBytes,
+    savedVideo,
     importLocalAudio,
     cancelInspection: handleCancelInspection,
     downloadModel: handleDownloadModel,

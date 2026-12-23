@@ -51,6 +51,9 @@ fn stop_active_work(app: &tauri::AppHandle) {
     state.runtime_cancelled.store(true, Ordering::SeqCst);
     state.inspect_cancelled.store(true, Ordering::SeqCst);
     state.app_update_cancelled.store(true, Ordering::SeqCst);
+    if let Err(error) = state::OperationGuard::request_cancel(&state, None) {
+        eprintln!("WhisperTube shutdown: {error}");
+    }
     process::shutdown();
 }
 
@@ -132,6 +135,13 @@ pub fn run() {
             app_update::install_app_update,
             app_update::cancel_app_update_download,
             commands::inspect_media,
+            commands::download_video,
+            commands::choose_download_folder,
+            commands::download_queue,
+            commands::read_playlist,
+            commands::list_downloads,
+            commands::reveal_download,
+            commands::forget_download,
             commands::inspect_local_audio,
             commands::start_transcription,
             commands::transcription_resume_stage,

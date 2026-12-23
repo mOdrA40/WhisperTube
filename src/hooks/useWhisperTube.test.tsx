@@ -17,6 +17,7 @@ const services = vi.hoisted(() => ({
   listJobCache: vi.fn(),
   discardJobCache: vi.fn(),
   inspectMedia: vi.fn(),
+  downloadVideo: vi.fn(),
   inspectLocalAudio: vi.fn(),
   pickLocalAudio: vi.fn(),
   startTranscription: vi.fn(),
@@ -115,6 +116,43 @@ function wrapper({ children }: { children: ReactNode }) {
 }
 
 describe("useWhisperTube", () => {
+  it("downloads the inspected URL without starting transcription and clears the saved path on edit", async () => {
+    const { result } = renderHook(() => useWhisperTube(), { wrapper });
+    await waitFor(() => expect(result.current.system).toEqual(system));
+    act(() => result.current.setUrl("https://youtu.be/video-id"));
+    await act(async () => result.current.inspectVideo());
+    services.downloadVideo.mockResolvedValueOnce("/movies/test.mp4");
+    await act(async () => result.current.downloadVideo());
+    expect(services.downloadVideo).toHaveBeenCalledWith(metadata.webpageUrl, metadata.title, expect.any(String), expect.any(String), expect.any(Function));
+    expect(result.current.savedVideo).toBe("/movies/test.mp4");
+    expect(result.current.metadata).toEqual(metadata);
+    expect(services.startTranscription).not.toHaveBeenCalled();
+    act(() => result.current.setUrl(""));
+    expect(result.current.savedVideo).toBeNull();
+  });
+
+  it("cancels the matching video download and ignores late progress", async () => {
+    const { result } = renderHook(() => useWhisperTube(), { wrapper });
+    await waitFor(() => expect(result.current.system).toEqual(system));
+    act(() => result.current.setUrl(metadata.webpageUrl));
+    await act(async () => result.current.inspectVideo());
+    let finish!: (path: null) => void;
+    services.downloadVideo.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.downloadVideo(); });
+    const [, , , id, progress] = services.downloadVideo.mock.calls.at(-1)!;
+    act(() => progress({ bytes: 512 }));
+    expect(result.current.videoBytes).toBe(512);
+    expect(result.current.operationActive).toBe(true);
+    await act(async () => result.current.cancelInspection());
+    expect(services.cancelJob).toHaveBeenCalledWith(id);
+    await act(async () => { finish(null); await pending; });
+    act(() => progress(1024));
+    expect(result.current.videoBytes).toBeNull();
+    expect(result.current.savedVideo).toBeNull();
+    expect(result.current.operationActive).toBe(false);
+  });
+
   it("runs Qwen on its own runtime without requiring a Whisper CPU engine", async () => {
     services.getSystemStatus.mockResolvedValue({ ...system, cpuEngine: false, qwenRuntime: true });
     services.listModels.mockResolvedValue([...models, { ...models[0], id: "qwen3-asr-1.7b-q8_0" }]);

@@ -1,3 +1,4 @@
+import { DownloadSimpleIcon } from "@phosphor-icons/react/dist/csr/DownloadSimple";
 import type { ReactNode } from "react";
 import { CpuIcon } from "@phosphor-icons/react/dist/csr/Cpu";
 import { ClockCounterClockwiseIcon } from "@phosphor-icons/react/dist/csr/ClockCounterClockwise";
@@ -33,6 +34,7 @@ export function AppShell({
   const customTitleBar = typeof navigator !== "undefined" && /windows|linux/i.test(navigator.userAgent);
   const pageCopy: Record<AppTab, { title: string; description: string }> = {
     transcribe: { title: t("page.transcribe.title"), description: t("page.transcribe.description") },
+    downloader: { title: t("nav.downloader"), description: t("dl.description") },
     history: { title: t("page.history.title"), description: t("page.history.description") },
     settings: { title: t("page.settings.title"), description: t("page.settings.description") },
   };
@@ -60,6 +62,13 @@ export function AppShell({
             onClick={() => onTabChange("transcribe")}
           >
             {t("nav.transcribe")}
+          </NavItem>
+          <NavItem
+            active={tab === "downloader"}
+            icon={<DownloadSimpleIcon aria-hidden="true" size={18} />}
+            onClick={() => onTabChange("downloader")}
+          >
+            {t("nav.downloader")}
           </NavItem>
           <NavItem
             active={tab === "history"}

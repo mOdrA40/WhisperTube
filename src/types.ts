@@ -1,4 +1,27 @@
-export type AppTab = "transcribe" | "history" | "settings";
+export type DownloadEntry = { title: string; url: string };
+export type DownloadProgress = {
+  bytes: number;
+  total: number | null;
+  estimated: boolean;
+  speed: number | null;
+  eta: number | null;
+  processing: boolean;
+};
+export type DownloadItem = DownloadEntry & {
+  progress?: DownloadProgress;
+  id: string;
+  quality: string;
+  status: "waiting" | "running" | "paused" | "failed" | "done";
+  error?: string;
+  path?: string | null;
+  bytes?: number;
+};
+export type DownloadQueueAction =
+  | { type: "load" | "clearDone" }
+  | { type: "add"; entries: DownloadEntry[]; quality: string }
+  | { type: "remove" | "retry"; id: string };
+export type DownloadRecord = { id: number; path: string; quality: string; bytes: number; createdAt: string };
+export type AppTab = "transcribe" | "downloader" | "history" | "settings";
 export type BackendChoice = "auto" | "cpu" | "cuda" | "metal" | "vulkan";
 
 export type AppUpdateInfo = {

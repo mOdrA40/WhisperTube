@@ -57,6 +57,7 @@
 @media (max-width: 850px) {
   .app-shell { grid-template-columns: 1fr; }
   .sidebar, .app-shell-with-window-titlebar .sidebar { position: static; height: auto; flex-direction: row; align-items: center; gap: 12px; padding: 12px 20px; border-right: 0; border-bottom: 1px solid var(--separator); }
+  .sidebar, .app-shell-with-window-titlebar .sidebar, .nav-container { flex-wrap: wrap; }
   .brand-header { padding: 0; }
   .brand-tagline, .sidebar-footer { display: none; }
   .nav-container { flex-direction: row; margin-left: auto; }

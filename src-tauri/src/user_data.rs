@@ -22,7 +22,7 @@ fn remove_dir_if_present(path: &Path) -> Result<(), String> {
 
 fn cleanup_targets(root: &Path) -> Vec<String> {
     let mut errors = Vec::new();
-    for path in ["models", "jobs", "runtime", "cookie-jars"] {
+    for path in ["models", "jobs", "runtime", "cookie-jars", "download-parts"] {
         if let Err(error) = remove_dir_if_present(&root.join(path)) {
             errors.push(error);
         }
@@ -130,6 +130,8 @@ mod tests {
     #[test]
     fn cleanup_removes_owned_database_sidecars_and_preserves_external_files() {
         let root = std::env::temp_dir().join(format!("whispertube-reset-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("download-parts/item")).unwrap();
+        fs::write(root.join("download-parts/item/source.part"), b"partial").unwrap();
         fs::create_dir_all(root.join("cookie-jars/jar")).unwrap();
         fs::write(root.join("cookie-jars/jar/cookies.txt"), b"internal copy").unwrap();
         for name in [
@@ -145,6 +147,7 @@ mod tests {
         assert!(cleanup_targets(&root).is_empty());
         assert!(cleanup_targets(&root).is_empty());
         for name in [
+            "download-parts",
             "cookie-jars",
             "whispertube.db",
             "whispertube.db-journal",

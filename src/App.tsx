@@ -10,6 +10,7 @@ import { useI18n } from "./i18n";
 
 // Keep secondary presentation modules out of the initial transcription bundle.
 // The operation-owning hook stays mounted in App while a page module loads.
+const DownloaderPage = lazy(() => import("./components/downloader/DownloaderPage"));
 const HistoryPage = lazy(() => import("./components/history/HistoryPage").then((module) => ({ default: module.HistoryPage })));
 const SettingsPage = lazy(() => import("./components/settings/SettingsPage").then((module) => ({ default: module.SettingsPage })));
 
@@ -98,6 +99,9 @@ export default function App() {
           onTabChange={app.setTab}
           onUrlChange={app.setUrl}
           onInspect={app.inspectVideo}
+          onDownloadVideo={app.downloadVideo}
+          videoBytes={app.videoBytes}
+          savedVideo={app.savedVideo}
           onImportAudio={app.importLocalAudio}
           onClear={app.clearTranscription}
           onCancelInspection={app.cancelInspection}
@@ -121,6 +125,7 @@ export default function App() {
           onSearchChange={app.setSearchQuery}
         />
       )}
+      {app.tab === "downloader" && <DownloaderPage downloads={app.downloader} busy={app.operationActive} />}
       {app.tab === "history" && (
         <HistoryPage
           history={app.history}

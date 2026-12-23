@@ -51,6 +51,22 @@ WhisperTube 是一款 local-first 桌面应用，使用 `yt-dlp`、FFmpeg 和本
 
 支持的来源包括 YouTube、TikTok、X/Twitter、Facebook、Instagram、Reddit、Twitch、Vimeo、Dailymotion、Pinterest、LinkedIn、Tumblr、Bilibili 和 VK。支持范围取决于当前 yt-dlp extractor，并可能随着平台变化而改变。
 
+**无需转录即可下载视频** — 粘贴链接，选择**检查视频**，再选择**下载 MP4** 并指定新文件名。无需安装 AI 模型。视频和音频轨道须兼容 MP4。媒体时长上限为 8 小时，输出文件上限为 4 GiB，下载超时为 2 小时。临时文件可能占用目标文件夹约 8 GiB 的空间。下载可取消，不会写入转录历史。
+
+### 下载中心
+
+选择单个视频或播放列表，粘贴链接，选择 MP4（360p、480p、720p、1080p、1440p 或 2160p/4K）或 192 kbps 立体声 MP3。分辨率是画面高度上限，若无可用轨道，该项会失败。点击添加到队列，每次最多导入 100 项。移除不需要的项目，选择文件夹并开始下载。
+
+可设置**同时下载数**（1–4，默认 2）。每个视频会显示进度、传输大小、速度和剩余时间（如有）。≈ 表示估算值。合并或转换后的文件大小可能不同。
+
+选择**暂停队列**可停止所有当前传输。关闭应用后重新打开下载中心，点击**继续下载**即可按顺序恢复，不会自动下载。若目标文件夹不可用，请重新选择。失败项目可点击重试后再次下载。
+
+本地 SQLite 保存网址、标题、格式、顺序、状态和目标文件夹。部分文件保存在应用数据目录的 `download-parts` 中。若服务器和媒体轨道支持，yt-dlp 将从已保存的字节或分片继续，否则可能重新下载。中断的 MP3 转换会从已下载的源文件重新开始。请为应用缓存和目标文件预留空间。
+
+移除队列项目会删除对应缓存。下载历史独立保存。移除历史记录或重置应用不会删除已导出的文件，重置会清空队列和缓存。
+
+Linux 和 macOS 开发者需要重新运行运行时安装脚本以启用 MP3 编码。
+
 为确保磁盘和内存使用可控，转录仅支持时长明确且不超过 8 小时的点播媒体和已结束的直播回放。推理按约五分钟一段运行，并使用经过验证的检查点恢复中断的任务。正在进行的直播和即将开始的直播会在下载前被拒绝。质量和内存限制详见下方的恢复转录说明。
 
 ## 功能
@@ -195,7 +211,7 @@ setup 会分别生成 CPU 和 Metal whisper runtime。`.app` 和 `.dmg` bundle �
 
 ```bash
 sudo apt-get update
-sudo apt-get install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils cmake pkg-config git nasm xz-utils
+sudo apt-get install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libmp3lame-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils cmake pkg-config git nasm xz-utils
 ```
 
 然后运行：

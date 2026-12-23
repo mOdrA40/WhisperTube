@@ -9,7 +9,7 @@ import { test } from "node:test";
 const hook = readFileSync(resolve("src-tauri/windows/hooks.nsh"), "utf8");
 const applicationRoot = "$LOCALAPPDATA\\app.whispertube.local";
 const notificationKey = "SOFTWARE\\Classes\\AppUserModelId\\app.whispertube.local";
-const ownedDirectories = ["models", "jobs", "runtime", "cookie-jars", "branding"];
+const ownedDirectories = ["models", "jobs", "runtime", "cookie-jars", "download-parts", "branding"];
 const databaseFiles = ["whispertube.db", "whispertube.db-journal", "whispertube.db-wal", "whispertube.db-shm"];
 
 test("development runtime cleanup preserves nested tracked placeholders", { skip: process.platform !== "win32" }, () => {

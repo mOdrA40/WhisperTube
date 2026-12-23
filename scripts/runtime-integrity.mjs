@@ -141,6 +141,14 @@ function writeUnixFfmpegReceipt(directory) {
   if (protocols.status !== 0 || !/^\s*https\s*$/m.test(inputProtocols)) {
     throw new Error(`FFmpeg bawaan harus mendukung input HTTPS: ${path}. ${protocols.stderr.trim()}`);
   }
+  const mp3 = spawnSync(path, [
+    "-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+    "-t", "0.2", "-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", "pipe:1",
+  ], { timeout: 15_000 });
+  if (mp3.error) throw mp3.error;
+  if (mp3.status !== 0 || !mp3.stdout.length) {
+    throw new Error(`FFmpeg gagal membuat MP3: ${mp3.stderr.toString().trim()}`);
+  }
   if (platform === "macos") {
     const smoke = fileURLToPath(new URL("./verify-hls-download.mjs", import.meta.url));
     const result = spawnSync(process.execPath, [smoke, directory], { stdio: "inherit", timeout: 90_000 });

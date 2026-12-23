@@ -5,6 +5,7 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AppShell } from "../components/layout/AppShell";
 import { TranscribePage } from "../components/transcribe/TranscribePage";
+import DownloaderPage from "../components/downloader/DownloaderPage";
 import { HistoryPage } from "../components/history/HistoryPage";
 import { SettingsPage } from "../components/settings/SettingsPage";
 import { ErrorAlert } from "../components/common/ErrorAlert";
@@ -76,8 +77,10 @@ const history = Array.from({ length: 12 }, (_, index) => ({
 const noop = () => undefined;
 
 function Fixture() {
-  const [tab, setTab] = useState<AppTab>(scene.startsWith("history") ? "history" : scene.startsWith("settings") ? "settings" : "transcribe");
+  const [tab, setTab] = useState<AppTab>(scene.startsWith("downloader") ? "downloader" : scene.startsWith("history") ? "history" : scene.startsWith("settings") ? "settings" : "transcribe");
   const [url, setUrl] = useState(scene === "empty" ? "" : "https://example.test/video");
+  const [quality, setQuality] = useState("1080");
+  const [playlist, setPlaylist] = useState(false);
   const [modelId, setModelId] = useState(models[1].id);
   const [computeTargetId, setComputeTargetId] = useState("auto");
   const [transcriptLanguage, setTranscriptLanguage] = useState("auto");
@@ -126,6 +129,19 @@ function Fixture() {
         onCancelModel={noop} onInstallCuda={noop} onCancelCuda={noop} onInstallAccelerator={noop}
         onCancelAccelerator={noop} onStart={noop} onCopy={() => setCopied(true)} onExport={noop}
         onRevealAudio={noop} onSearchChange={setSearch} />}
+      {tab === "downloader" && <DownloaderPage busy={false} downloads={{
+        url, quality, setQuality, playlist, offset: 0, folder: "C:/Videos", changeSource: (value, multiple) => {
+          setUrl(value);
+          if (multiple !== undefined) setPlaylist(multiple);
+        },
+        queue: [
+          { id: "1", title: result.title, quality: "1080", url, status: scene === "downloader-paused" ? "paused" : "waiting", bytes: 2096128 },
+          { id: "2", title: "Morning sounds", quality: "mp3", url, status: "done", path: "C:/Videos/Morning sounds.mp3" },
+        ],
+        parallel: "2", setParallel: () => {}, queueState: "ready", restore: async () => {}, phase: null, active: false, cancelling: false, notice: "", history: [], more: false,
+        add: noop, cancel: async () => {}, reset: noop, start: async () => {}, chooseFolder: async () => {},
+        remove: async () => {}, clearDone: async () => {}, retry: async () => {}, loadHistory: async () => {}, reveal: async () => {}, forget: async () => {},
+      }} />}
       {tab === "history" && <HistoryPage history={scene === "history-empty" ? [] : history} hasMore loadingMore={false} operationActive={false}
         onRefresh={noop} onLoadMore={noop} onLoad={noop} onDelete={fail}
         onDeleteFiles={fail} onListFiles={async () => {

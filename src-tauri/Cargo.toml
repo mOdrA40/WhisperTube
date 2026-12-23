@@ -66,3 +66,12 @@ windows-registry = "0.6"
 
 [patch.crates-io]
 tauri-plugin-updater = { path = "vendor/tauri-plugin-updater" }
+
+# Keep local development and test artifacts small. Release settings are unchanged.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

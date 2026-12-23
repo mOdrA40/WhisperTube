@@ -322,6 +322,12 @@ src-tauri\target\release\bundle\
 
 `npm run tauri:build` is the full release build: it compiles Rust in release mode, builds the frontend, bundles runtime resources, and creates the Windows installer. It is not required for every development test.
 
+### Build cache budget
+
+Successful npm Tauri release builds clear only `build`, `deps`, `incremental` and `.fingerprint` under `src-tauri/target/release`. App binaries, runtime and signed bundles outside those directories stay in place. Dev and test profiles disable debug symbols and incremental compilation. Rebuilds can take longer.
+
+Before and after `npm run tauri:dev` and after successful Tauri builds, the same four debug directories are cleared if their combined size exceeds 2 GiB. Set `WHISPERTUBE_DEV_CACHE_MB` in MiB (0 always clears). Usage can exceed the budget between checks. Run `npm run cache:trim` to check debug manually after direct Cargo commands or forced exits. Use `npm run clean:build` to clear both caches. The helper requires rustc 1.89+, targets only the standard local paths and refuses locked or linked caches.
+
 ## Build macOS and Linux bundles from source
 
 The Windows installer is not the only build path. macOS and Linux must be

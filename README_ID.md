@@ -207,6 +207,16 @@ WhisperTube hanya meneruskan salinan cookies ke proses yt-dlp lokal untuk job ya
 
 Installer berada di sekitar `src-tauri\target\release\bundle\`. `npm run tauri:build` adalah release build penuh: compile Rust mode release, build frontend, bundling runtime, dan membuat installer.
 
+### Batas cache kompilasi
+
+Setelah build release Tauri lewat npm berhasil, skrip membersihkan `build`, `deps`, `incremental`, dan `.fingerprint` di `src-tauri/target/release`. File aplikasi, runtime, installer dan tanda tangan updater di luar direktori cache tetap disimpan. Kompilasi berikutnya bisa lebih lama.
+
+Cache debug diperiksa sebelum dan sesudah `npm run tauri:dev`, serta setelah build Tauri berhasil. Jika total empat direktori cache debug melebihi **2 GiB**, semuanya dibersihkan. Ini batas saat pemeriksaan. Selama kompilasi penggunaan disk bisa lebih besar. Profil dev dan test menonaktifkan simbol debug dan kompilasi inkremental.
+
+- Atur `$env:WHISPERTUBE_DEV_CACHE_MB = "1024"` di PowerShell untuk batas 1 GiB di sesi tersebut. Nilai 0 selalu membersihkan cache saat pemeriksaan.
+- `npm run cache:trim` memeriksa batas debug secara manual, misalnya setelah menjalankan Cargo langsung. `npm run clean:build` membersihkan kedua cache tanpa batas ukuran.
+- Pembersihan memakai `rustc` 1.89+ dan hanya menyasar direktori lokal standar. Perintah Cargo langsung, direktori target kustom, dan sesi yang dihentikan paksa tidak memiliki pemeriksaan otomatis saat keluar. Jika Cargo sedang memakai cache atau terdeteksi tautan, pembersihan profil tersebut ditolak. Coba lagi setelah Cargo berhenti.
+
 ## Pembaruan aplikasi
 
 WhisperTube memiliki updater di dalam aplikasi. Aplikasi memeriksa release bertanda tangan, menampilkan banner jika versi baru tersedia, lalu mengunduh dan memasang updater dari Settings tanpa user membuka GitHub. GitHub Release tetap menjadi tempat distribusi file di belakang layar, bukan backend aplikasi.

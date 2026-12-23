@@ -186,6 +186,12 @@ WhisperTube 只会在本地任务中将导入的 cookies 文件传递给 yt-dlp�
 
 安装程序通常位于 `src-tauri\target\release\bundle\`。`npm run tauri:build` 是完整的 release 构建：编译 release 模式 Rust、构建前端、打包 runtime 资源并创建安装程序。
 
+### 编译缓存限制
+
+通过 npm 成功构建 Tauri 发布版后，仅清理 `src-tauri/target/release` 下的 `build`、`deps`、`incremental` 和 `.fingerprint`。保留这些目录以外的应用、运行时、安装包及签名。开发和测试配置关闭调试符号和增量编译，重新编译可能更慢。
+
+在 `npm run tauri:dev` 前后及 Tauri 构建成功后，若上述四个调试缓存目录合计超过 2 GiB，将清空它们。可通过 `WHISPERTUBE_DEV_CACHE_MB` 设置上限（MiB，0 表示每次清理）。两次检查之间可能超出上限。直接运行 Cargo 或强制退出后可用 `npm run cache:trim` 手动检查，`npm run clean:build` 清理两种缓存。清理工具要求 rustc 1.89+，仅处理标准本地路径，遇到锁定或链接目录时拒绝清理。
+
 ## 从 source 构建 macOS 和 Linux
 
 macOS/Linux 构建必须在对应的 native host 上执行，因为 Tauri 使用系统的
